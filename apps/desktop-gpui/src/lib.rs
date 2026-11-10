@@ -13,7 +13,7 @@ use rawweave_color::{DisplayTransform, SrgbDisplayTransform};
 use rawweave_image::{ColorDomain, Dimensions, Image, PixelFormat};
 use rawweave_node_api::{EvaluationContext, Value};
 use rawweave_project::EditorCore;
-use rawweave_raw::{RawDecodeLimits, RawloaderDecoder};
+use rawweave_raw::{FlashRawDecoder, RawDecodeLimits};
 use rawweave_rendering::CancellationToken;
 use std::{
     io::Read,
@@ -96,7 +96,7 @@ impl Source {
                 .map_err(|e| e.to_string());
         }
         let bytes = bounded_read(path, RawDecodeLimits::default().max_input_bytes)?;
-        let frame = RawloaderDecoder::default()
+        let frame = FlashRawDecoder::default()
             .decode(&bytes)
             .map_err(|e| e.to_string())?;
         Ok(Self::Raw {

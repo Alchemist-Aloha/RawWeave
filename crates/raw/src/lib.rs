@@ -1,11 +1,11 @@
 //! RAW foundations and decoder adapters.
 //!
-//! The public decoder boundary deliberately does not expose vendor types. `RawlerDecoder`
-//! extracts sensor data through dnglab's pure-Rust decoder; development stays in graph nodes.
+//! The public decoder boundary deliberately does not expose vendor types. `FlashRawDecoder`
+//! extracts sensor samples through FlashRaw; development stays in graph nodes.
 //! Real camera files cover decoder integration; deterministic fixtures validate algorithms.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -55,35 +55,9 @@ impl Orientation {
     }
 }
 
-impl From<rawloader::Orientation> for Orientation {
-    fn from(value: rawloader::Orientation) -> Self {
-        match value {
-            rawloader::Orientation::Normal => Self::Normal,
-            rawloader::Orientation::HorizontalFlip => Self::HorizontalFlip,
-            rawloader::Orientation::Rotate180 => Self::Rotate180,
-            rawloader::Orientation::VerticalFlip => Self::VerticalFlip,
-            rawloader::Orientation::Transpose => Self::Transpose,
-            rawloader::Orientation::Rotate90 => Self::Rotate90,
-            rawloader::Orientation::Transverse => Self::Transverse,
-            rawloader::Orientation::Rotate270 => Self::Rotate270,
-            rawloader::Orientation::Unknown => Self::Unknown,
-        }
-    }
-}
-
-impl From<rawler::Orientation> for Orientation {
-    fn from(value: rawler::Orientation) -> Self {
-        match value {
-            rawler::Orientation::Normal => Self::Normal,
-            rawler::Orientation::HorizontalFlip => Self::HorizontalFlip,
-            rawler::Orientation::Rotate180 => Self::Rotate180,
-            rawler::Orientation::VerticalFlip => Self::VerticalFlip,
-            rawler::Orientation::Transpose => Self::Transpose,
-            rawler::Orientation::Rotate90 => Self::Rotate90,
-            rawler::Orientation::Transverse => Self::Transverse,
-            rawler::Orientation::Rotate270 => Self::Rotate270,
-            rawler::Orientation::Unknown => Self::Unknown,
-        }
+impl From<flashraw::Orientation> for Orientation {
+    fn from(value: flashraw::Orientation) -> Self {
+        parse_orientation(value.exif()).unwrap_or_default()
     }
 }
 
@@ -1331,20 +1305,22 @@ fn exif_slice(bytes: &[u8], offset: u32, length: u32) -> Option<&[u8]> {
     bytes.get(start..end)
 }
 
-/// Adapter around dnglab's `rawler` decoder, including compressed RAF and CR3.
+/// Sensor-only FlashRaw adapter. Development remains in graph nodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RawlerDecoder {
+pub struct FlashRawDecoder {
     limits: RawDecodeLimits,
 }
 
-/// Compatibility spelling for callers that use the library's capitalized name.
-pub type RawLoaderDecoder = RawlerDecoder;
 /// Legacy adapter name retained for source compatibility.
-pub type RawloaderDecoder = RawlerDecoder;
-/// Compatibility spelling for callers that refer to this type as an adapter.
-pub type RawloaderAdapter = RawlerDecoder;
+pub type RawlerDecoder = FlashRawDecoder;
+/// Legacy adapter name retained for source compatibility.
+pub type RawLoaderDecoder = FlashRawDecoder;
+/// Legacy adapter name retained for source compatibility.
+pub type RawloaderDecoder = FlashRawDecoder;
+/// Legacy adapter name retained for source compatibility.
+pub type RawloaderAdapter = FlashRawDecoder;
 
-impl RawlerDecoder {
+impl FlashRawDecoder {
     /// Construct a decoder with explicit resource limits.
     pub const fn with_limits(limits: RawDecodeLimits) -> Self {
         Self { limits }
@@ -1355,32 +1331,40 @@ impl RawlerDecoder {
         self.limits
     }
 
-    /// Decode bytes with rawler after applying encoded and declared-dimension limits.
+    /// Decode sensor bytes with encoded-input and sensor-layout limits.
     pub fn decode_bytes(&self, input: &[u8]) -> Result<RawFrame, RawError> {
         <Self as RawDecoder>::decode(self, input)
     }
 
-    /// Decode bytes with rawler.
+    /// Decode sensor bytes without development or normalization.
     pub fn decode(&self, input: &[u8]) -> Result<RawFrame, RawError> {
         self.decode_bytes(input)
     }
 
-    /// Decode a file through rawler after checking its filesystem size.
+    /// Decode a file with a bounded read, even if it grows after inspection.
     pub fn decode_file(&self, path: impl AsRef<std::path::Path>) -> Result<RawFrame, RawError> {
-        let path = path.as_ref();
-        let metadata = std::fs::metadata(path)
+        let file =
+            std::fs::File::open(path).map_err(|error| RawError::Decoder(error.to_string()))?;
+        let metadata = file
+            .metadata()
             .map_err(|error| RawError::Decoder(format!("failed to inspect RAW file: {error}")))?;
         let file_size = usize::try_from(metadata.len()).map_err(|_| RawError::InputTooLarge {
             actual: usize::MAX,
             max: self.limits.max_input_bytes,
         })?;
         self.limits.validate_input_size(file_size)?;
-        let bytes = std::fs::read(path).map_err(|error| RawError::Decoder(error.to_string()))?;
+        let read_limit = u64::try_from(self.limits.max_input_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut bytes = Vec::new();
+        file.take(read_limit)
+            .read_to_end(&mut bytes)
+            .map_err(|error| RawError::Decoder(error.to_string()))?;
         self.decode_bytes(&bytes)
     }
 }
 
-impl RawDecoder for RawlerDecoder {
+impl RawDecoder for FlashRawDecoder {
     fn decode(&self, input: &[u8]) -> Result<RawFrame, RawError> {
         self.limits.validate_input_size(input.len())?;
         if let Some((dimensions, samples_per_pixel)) = predecode_dimensions(input)? {
@@ -1388,47 +1372,41 @@ impl RawDecoder for RawlerDecoder {
                 .validate_predecode(dimensions, samples_per_pixel)?;
         }
         catch_unwind(AssertUnwindSafe(|| {
-            let source = rawler::rawsource::RawSource::new_from_slice(input);
-            let params = rawler::decoders::RawDecodeParams::default();
-            let decoder = rawler::get_decoder(&source)
+            let decoder = flashraw::FlashRaw::open(input)
                 .map_err(|error| RawError::Decoder(error.to_string()))?;
-            // Dummy decoding reads the actual sensor layout without allocating pixel data.
-            // TIFF EXIF dimensions can describe only the embedded JPEG, not the sensor.
-            let header = match catch_unwind(AssertUnwindSafe(|| {
-                decoder.raw_image(&source, &params, true)
-            })) {
-                Ok(result) => result.map_err(|error| RawError::Decoder(error.to_string()))?,
-                Err(_) if has_prefix(input, b"FUJIFILM") => {
-                    // rawler 0.8 reads uninitialized pixels in rotated Super CCD dummy decoding.
-                    // Keep the established legacy adapter until upstream fixes this preflight.
-                    let decoded = rawloader::decode(&mut Cursor::new(input))
-                        .map_err(|error| RawError::Decoder(error.to_string()))?;
-                    return adapt_rawloader_image(decoded, input, self.limits);
-                }
-                Err(_) => {
-                    return Err(RawError::Decoder(
-                        "rawler panicked during sensor preflight".to_owned(),
-                    ));
-                }
-            };
+            // Container/EXIF dimensions may describe the preview, not the sensor.
+            let header = decoder.frame_info();
             self.limits.validate_predecode(
-                Dimensions::new(
-                    u32::try_from(header.width).map_err(|_| RawError::DimensionsOverflow)?,
-                    u32::try_from(header.height).map_err(|_| RawError::DimensionsOverflow)?,
-                ),
-                header.cpp,
+                Dimensions::new(header.width, header.height),
+                usize::try_from(header.cpp).map_err(|_| RawError::DimensionsOverflow)?,
             )?;
+            if header.cpp != 1 || header.cfa.is_none() {
+                return Err(RawError::UnsupportedData(
+                    "expected a sensor CFA mosaic".to_owned(),
+                ));
+            }
+            let options = flashraw::DecodeOptions {
+                output: flashraw::OutputFormat::RawF32,
+                apply_opcodes: false,
+                corruption_policy: flashraw::CorruptionPolicy::Strict,
+                limits: flashraw::Limits::default()
+                    .with_max_samples(
+                        u64::try_from(self.limits.max_samples.min(self.limits.max_pixels))
+                            .map_err(|_| RawError::DimensionsOverflow)?,
+                    )
+                    .with_max_dimension(self.limits.max_width.max(self.limits.max_height)),
+                ..Default::default()
+            };
             let decoded = decoder
-                .raw_image(&source, &params, false)
+                .decode(options)
                 .map_err(|error| RawError::Decoder(error.to_string()))?;
-            let metadata = decoder.raw_metadata(&source, &params).ok();
-            adapt_rawler_image(decoded, metadata, input, self.limits)
+            adapt_flashraw_image(decoded, input, self.limits)
         }))
-        .map_err(|_| RawError::Decoder("rawler panicked while parsing input".to_owned()))?
+        .map_err(|_| RawError::Decoder("FlashRaw panicked while parsing input".to_owned()))?
     }
 
     fn decode_file(&self, path: &std::path::Path) -> Result<RawFrame, RawError> {
-        RawlerDecoder::decode_file(self, path)
+        FlashRawDecoder::decode_file(self, path)
     }
 }
 
@@ -1664,201 +1642,78 @@ fn declared_dimensions(input: &[u8]) -> Option<Dimensions> {
     .flatten()
 }
 
-fn adapt_rawloader_image(
-    image: rawloader::RawImage,
+fn adapt_flashraw_image(
+    image: flashraw::RawFrame,
     input: &[u8],
     limits: RawDecodeLimits,
 ) -> Result<RawFrame, RawError> {
     if image.cpp != 1 {
         return Err(RawError::UnsupportedData(format!(
-            "rawloader returned {} components per pixel",
+            "FlashRaw returned {} components per pixel",
             image.cpp
         )));
     }
-    let dimensions = Dimensions::new(
-        u32::try_from(image.width).map_err(|_| RawError::DimensionsOverflow)?,
-        u32::try_from(image.height).map_err(|_| RawError::DimensionsOverflow)?,
-    );
+    let dimensions = Dimensions::new(image.width, image.height);
     let pixel_count = limits.validate_dimensions(dimensions)?;
-    let sample_count = match &image.data {
-        rawloader::RawImageData::Integer(data) => data.len(),
-        rawloader::RawImageData::Float(data) => data.len(),
-    };
-    limits.validate_sample_count(sample_count)?;
-    if sample_count != pixel_count {
-        return Err(RawError::SampleCountMismatch {
-            dimensions,
-            expected: pixel_count,
-            actual: sample_count,
-        });
-    }
-    let cfa_width = u32::try_from(image.cfa.width).map_err(|_| RawError::DimensionsOverflow)?;
-    let cfa_height = u32::try_from(image.cfa.height).map_err(|_| RawError::DimensionsOverflow)?;
-    if cfa_width == 0 || cfa_height == 0 {
-        return Err(RawError::UnsupportedData(
-            "rawloader returned an invalid CFA".to_owned(),
-        ));
-    }
-    let raw_cfa = &image.cfa;
-    let cfa_colors: Vec<_> = (0..cfa_height)
-        .flat_map(|y| {
-            (0..cfa_width).map(move |x| match raw_cfa.color_at(y as usize, x as usize) {
-                0 => CfaColor::Red,
-                1 => CfaColor::Green,
-                2 => CfaColor::Blue,
-                3 => CfaColor::Extra,
-                _ => CfaColor::Unknown,
-            })
-        })
-        .collect();
-    if cfa_colors
-        .iter()
-        .any(|color| matches!(color, CfaColor::Extra | CfaColor::Unknown))
-    {
-        return Err(RawError::UnsupportedData(
-            "rawloader returned a CFA with unsupported RGBE or unknown channels".to_owned(),
-        ));
-    }
-    let cfa = CfaPattern::new(cfa_width, cfa_height, cfa_colors)?;
     let samples = match image.data {
-        rawloader::RawImageData::Integer(data) => data.into_iter().map(f32::from).collect(),
-        rawloader::RawImageData::Float(data) => data,
-    };
-    let white_levels = image.whitelevels.map(f32::from);
-    let bit_depth = infer_bit_depth(white_levels);
-    let mosaic = Mosaic::new(
-        dimensions,
-        samples,
-        bit_depth,
-        cfa,
-        image.orientation.into(),
-    )?;
-    let camera = CameraMetadata {
-        make: image.make.clone(),
-        model: image.model.clone(),
-        orientation: image.orientation.into(),
-        dimensions: Some(dimensions),
-        ..CameraMetadata::default()
-    };
-    let parsed = parse_exif_metadata(input).ok();
-    let camera = merge_camera_metadata(camera, parsed.as_ref().map(|metadata| &metadata.camera));
-    let mut tags = parsed
-        .as_ref()
-        .map(|metadata| metadata.exif.tags.clone())
-        .unwrap_or_default();
-    tags.insert("clean_make".to_owned(), image.clean_make.clone());
-    tags.insert("clean_model".to_owned(), image.clean_model.clone());
-    tags.insert("cpp".to_owned(), image.cpp.to_string());
-    let exif = ExifMetadata { tags };
-    let lens_profile = camera.lens.as_deref().map(|lens| {
-        LensProfileRegistry::built_in()
-            .profile_for(&camera)
-            .unwrap_or_else(|| LensProfile::unavailable(lens))
-    });
-    let embedded_preview =
-        EmbeddedPreview::from_bytes(parsed.and_then(|metadata| metadata.embedded_preview));
-    let profile = CameraProfile::from_xyz_to_camera(
-        camera.make.clone(),
-        camera.model.clone(),
-        image.xyz_to_cam,
-    )?;
-    RawFrame::new(
-        mosaic,
-        image.blacklevels.map(f32::from),
-        white_levels,
-        camera,
-        profile,
-        lens_profile,
-        embedded_preview,
-        exif,
-    )
-}
-
-fn adapt_rawler_image(
-    image: rawler::RawImage,
-    metadata: Option<rawler::decoders::RawMetadata>,
-    input: &[u8],
-    limits: RawDecodeLimits,
-) -> Result<RawFrame, RawError> {
-    if image.cpp != 1 {
-        return Err(RawError::UnsupportedData(format!(
-            "rawler returned {} components per pixel",
-            image.cpp
-        )));
-    }
-    let dimensions = Dimensions::new(
-        u32::try_from(image.width).map_err(|_| RawError::DimensionsOverflow)?,
-        u32::try_from(image.height).map_err(|_| RawError::DimensionsOverflow)?,
-    );
-    let pixel_count = limits.validate_dimensions(dimensions)?;
-    let sample_count = match &image.data {
-        rawler::RawImageData::Integer(data) => data.len(),
-        rawler::RawImageData::Float(data) => data.len(),
-    };
-    limits.validate_sample_count(sample_count)?;
-    if sample_count != pixel_count {
-        return Err(RawError::SampleCountMismatch {
-            dimensions,
-            expected: pixel_count,
-            actual: sample_count,
-        });
-    }
-    let raw_cfa = match &image.photometric {
-        rawler::rawimage::RawPhotometricInterpretation::Cfa(config) => &config.cfa,
+        flashraw::RawPixelData::F32(samples) => samples,
         _ => {
             return Err(RawError::UnsupportedData(
-                "expected a sensor CFA mosaic".to_owned(),
+                "expected float sensor samples".to_owned(),
             ));
         }
     };
-    let cfa_width = u32::try_from(raw_cfa.width).map_err(|_| RawError::DimensionsOverflow)?;
-    let cfa_height = u32::try_from(raw_cfa.height).map_err(|_| RawError::DimensionsOverflow)?;
-    if cfa_width == 0 || cfa_height == 0 {
-        return Err(RawError::UnsupportedData(
-            "rawler returned an invalid CFA".to_owned(),
-        ));
+    limits.validate_sample_count(samples.len())?;
+    if samples.len() != pixel_count {
+        return Err(RawError::SampleCountMismatch {
+            dimensions,
+            expected: pixel_count,
+            actual: samples.len(),
+        });
     }
-    let cfa_colors: Vec<_> = (0..cfa_height)
-        .flat_map(|y| {
-            (0..cfa_width).map(move |x| match raw_cfa.color_at(y as usize, x as usize) {
-                0 => CfaColor::Red,
-                1 => CfaColor::Green,
-                2 => CfaColor::Blue,
-                3 => CfaColor::Extra,
-                _ => CfaColor::Unknown,
-            })
+    let raw_cfa = image
+        .cfa
+        .ok_or_else(|| RawError::UnsupportedData("expected a sensor CFA mosaic".to_owned()))?;
+    let colors = raw_cfa
+        .colors()
+        .into_iter()
+        .map(|color| match color {
+            flashraw::CfaColor::Red => Ok(CfaColor::Red),
+            flashraw::CfaColor::Green => Ok(CfaColor::Green),
+            flashraw::CfaColor::Blue => Ok(CfaColor::Blue),
+            _ => Err(RawError::UnsupportedData(
+                "unsupported non-RGB CFA channel".to_owned(),
+            )),
         })
-        .collect();
-    if cfa_colors
-        .iter()
-        .any(|color| matches!(color, CfaColor::Extra | CfaColor::Unknown))
-    {
-        return Err(RawError::UnsupportedData(
-            "rawler returned a CFA with unsupported RGBE or unknown channels".to_owned(),
-        ));
-    }
-    let cfa = CfaPattern::new(cfa_width, cfa_height, cfa_colors)?;
-    let black_levels = adapt_black_levels(&image.blacklevel, &cfa)?;
-    let white_levels = match image.whitelevel.0.as_slice() {
+        .collect::<Result<Vec<_>, _>>()?;
+    let cfa = CfaPattern::new(
+        u32::try_from(raw_cfa.width()).map_err(|_| RawError::DimensionsOverflow)?,
+        u32::try_from(raw_cfa.height()).map_err(|_| RawError::DimensionsOverflow)?,
+        colors,
+    )?;
+    let black_levels = adapt_black_levels(&image.black_level, &cfa)?;
+    let white_levels = match image.white_level.values.as_slice() {
         [level] => [*level as f32; 4],
         [r, g, b] | [r, g, b, _] => [*r as f32, *g as f32, *b as f32, *g as f32],
         _ => return Err(RawError::UnsupportedData("invalid white levels".to_owned())),
     };
-    // Prefer daylight calibration, with a deterministic fallback to another supplied illuminant.
+    // Prefer daylight calibration, then the lowest supplied illuminant identifier.
     let matrix = image
-        .color_matrix
-        .get(&rawler::imgop::xyz::Illuminant::D65)
+        .color_matrices
+        .color
+        .iter()
+        .find(|matrix| matrix.illuminant == flashraw::Illuminant::D65)
         .or_else(|| {
             image
-                .color_matrix
+                .color_matrices
+                .color
                 .iter()
-                .min_by_key(|(illuminant, _)| **illuminant as u32)
-                .map(|(_, matrix)| matrix)
+                .min_by_key(|matrix| matrix.illuminant.0)
         })
         .ok_or_else(|| {
             RawError::InvalidCameraMatrix("decoder supplied no color matrix".to_owned())
         })?;
-    let matrix: [f32; 9] = matrix.as_slice().try_into().map_err(|_| {
+    let matrix: [f32; 9] = matrix.values.as_slice().try_into().map_err(|_| {
         RawError::UnsupportedData("expected a three-channel camera matrix".to_owned())
     })?;
     let xyz_to_camera = [
@@ -1867,51 +1722,39 @@ fn adapt_rawler_image(
         [matrix[6], matrix[7], matrix[8]],
         [0.0; 3],
     ];
-    let orientation = metadata
-        .as_ref()
-        .and_then(|metadata| metadata.exif.orientation)
-        .and_then(|value| parse_orientation(u32::from(value)))
-        .unwrap_or_else(|| image.orientation.into());
-    let samples = match image.data {
-        rawler::RawImageData::Integer(data) => data.into_iter().map(f32::from).collect(),
-        rawler::RawImageData::Float(data) => data,
-    };
-    let bit_depth = infer_bit_depth(white_levels);
-    let mosaic = Mosaic::new(dimensions, samples, bit_depth, cfa, orientation)?;
-    let vendor_exif = metadata.map(|metadata| metadata.exif).unwrap_or_default();
+    let orientation = image.orientation.into();
+    let mosaic = Mosaic::new(dimensions, samples, image.bits_per_sample, cfa, orientation)?;
+    let metadata = image.metadata;
     let camera = CameraMetadata {
-        make: image.make.clone(),
-        model: image.model.clone(),
-        lens: vendor_exif.lens_model,
-        iso: vendor_exif
-            .iso_speed
-            .or(vendor_exif.iso_speed_ratings.map(u32::from)),
-        aperture: vendor_exif
-            .fnumber
-            .map(|value| value.as_f32())
-            .filter(|value| value.is_finite()),
-        shutter_seconds: vendor_exif
+        make: metadata.make,
+        model: metadata.model,
+        lens: metadata.lens.model,
+        iso: metadata.exposure.iso,
+        aperture: metadata.exposure.f_number.filter(|value| value.is_finite()),
+        shutter_seconds: metadata
+            .exposure
             .exposure_time
-            .map(|value| value.as_f32())
+            .map(|value| value as f32)
             .filter(|value| value.is_finite()),
-        focal_length_mm: vendor_exif
+        focal_length_mm: metadata
+            .exposure
             .focal_length
-            .map(|value| value.as_f32())
             .filter(|value| value.is_finite()),
-        capture_time: vendor_exif.date_time_original.map(normalize_capture_time),
+        capture_time: metadata.capture_time.map(normalize_capture_time),
         orientation,
         dimensions: Some(dimensions),
     };
     let parsed = parse_exif_metadata(input).ok();
-    let camera = merge_camera_metadata(camera, parsed.as_ref().map(|metadata| &metadata.camera));
+    let mut camera =
+        merge_camera_metadata(camera, parsed.as_ref().map(|metadata| &metadata.camera));
+    camera.dimensions = Some(dimensions);
     let mut tags = parsed
         .as_ref()
         .map(|metadata| metadata.exif.tags.clone())
         .unwrap_or_default();
-    tags.insert("clean_make".to_owned(), image.clean_make.clone());
-    tags.insert("clean_model".to_owned(), image.clean_model.clone());
+    tags.insert("clean_make".to_owned(), metadata.canonical_make);
+    tags.insert("clean_model".to_owned(), metadata.canonical_model);
     tags.insert("cpp".to_owned(), image.cpp.to_string());
-    let exif = ExifMetadata { tags };
     let lens_profile = camera.lens.as_deref().map(|lens| {
         LensProfileRegistry::built_in()
             .profile_for(&camera)
@@ -1932,36 +1775,41 @@ fn adapt_rawler_image(
         profile,
         lens_profile,
         embedded_preview,
-        exif,
+        ExifMetadata { tags },
     )
 }
 
-// The frame schema stores RGB channel levels; rawler supplies a spatial repeat pattern.
-// ponytail: average the two green sites; use spatial black levels if per-site correction is needed.
+// shortcut: average same-color sites; extend the frame schema before per-site black correction.
 fn adapt_black_levels(
-    level: &rawler::rawimage::BlackLevel,
+    level: &flashraw::BlackLevel,
     cfa: &CfaPattern,
 ) -> Result<[f32; 4], RawError> {
-    let expected = level
-        .width
-        .checked_mul(level.height)
-        .ok_or(RawError::DimensionsOverflow)?;
-    if level.cpp != 1 || expected == 0 || level.levels.len() != expected {
+    let expected = usize::from(level.cols) * usize::from(level.rows);
+    if level.samples != 1
+        || expected == 0
+        || level.values.len() != expected
+        || !level.row_deltas.is_empty()
+        || !level.col_deltas.is_empty()
+    {
         return Err(RawError::UnsupportedData(
-            "invalid black level pattern".to_owned(),
+            "invalid or unsupported spatial black level pattern".to_owned(),
         ));
     }
-    if expected == 1 {
-        return Ok([level.levels[0].as_f32(); 4]);
+    if let Some(value) = level.values.first().filter(|_| level.is_uniform()) {
+        return Ok([*value; 4]);
     }
-    if level.width != cfa.width() as usize || level.height != cfa.height() as usize {
+    if !cfa.width().is_multiple_of(u32::from(level.cols))
+        || !cfa.height().is_multiple_of(u32::from(level.rows))
+    {
         return Err(RawError::UnsupportedData(
-            "black level repeat differs from CFA".to_owned(),
+            "black level repeat does not tile the CFA".to_owned(),
         ));
     }
+    let width = usize::try_from(cfa.width()).map_err(|_| RawError::DimensionsOverflow)?;
     let mut sums = [0.0; 4];
     let mut counts = [0_u32; 4];
-    for (value, color) in level.levels.iter().zip(cfa.colors()) {
+    for (index, color) in cfa.colors().iter().enumerate() {
+        let value = level.at(index % width, index / width, 0);
         let channel = match color {
             CfaColor::Red => 0,
             CfaColor::Green => 1,
@@ -1972,7 +1820,7 @@ fn adapt_black_levels(
                 ));
             }
         };
-        sums[channel] += value.as_f32();
+        sums[channel] += value;
         counts[channel] += 1;
     }
     for channel in 0..3 {
@@ -1992,6 +1840,30 @@ mod decoder_adaptation_tests {
     use super::*;
 
     #[test]
+    fn black_level_repeat_tiles_over_taller_cfa() {
+        let cfa = CfaPattern::new(
+            2,
+            4,
+            vec![
+                CfaColor::Green,
+                CfaColor::Red,
+                CfaColor::Blue,
+                CfaColor::Green,
+                CfaColor::Green,
+                CfaColor::Blue,
+                CfaColor::Red,
+                CfaColor::Green,
+            ],
+        )
+        .unwrap();
+        let level = flashraw::BlackLevel::pattern2x2([1.0, 10.0, 0.0, 0.0]);
+        assert_eq!(
+            adapt_black_levels(&level, &cfa).unwrap(),
+            [5.0, 0.5, 5.0, 0.5]
+        );
+    }
+
+    #[test]
     fn spatial_black_levels_follow_cfa_colors_not_site_order() {
         let cfa = CfaPattern::new(
             2,
@@ -2004,20 +1876,25 @@ mod decoder_adaptation_tests {
             ],
         )
         .unwrap();
-        let level = rawler::rawimage::BlackLevel::new(&[20_u16, 30, 10, 24], 2, 2, 1);
+        let level = flashraw::BlackLevel::pattern2x2([20.0, 30.0, 10.0, 24.0]);
         assert_eq!(
             adapt_black_levels(&level, &cfa).unwrap(),
             [10.0, 22.0, 30.0, 22.0]
         );
         assert_eq!(
-            adapt_black_levels(&rawler::rawimage::BlackLevel::new(&[7_u16], 1, 1, 1), &cfa)
-                .unwrap(),
+            adapt_black_levels(&flashraw::BlackLevel::uniform(7.0), &cfa).unwrap(),
             [7.0; 4]
         );
-        let invalid = rawler::rawimage::BlackLevel {
-            levels: vec![],
-            ..level
-        };
+        assert_eq!(
+            adapt_black_levels(
+                &flashraw::BlackLevel::pattern2x2([7.0; 4]),
+                &xtrans_pattern()
+            )
+            .unwrap(),
+            [7.0; 4]
+        );
+        let mut invalid = level;
+        invalid.values.clear();
         assert!(adapt_black_levels(&invalid, &cfa).is_err());
     }
 }
@@ -2060,15 +1937,6 @@ fn merge_camera_metadata(
         base.orientation = parsed.orientation;
     }
     base
-}
-
-fn infer_bit_depth(white_levels: [f32; 4]) -> u8 {
-    let white = white_levels
-        .iter()
-        .copied()
-        .filter(|value| value.is_finite() && *value >= 1.0)
-        .fold(1.0_f32, f32::max);
-    white.log2().ceil().clamp(1.0, 32.0) as u8
 }
 
 struct FixtureSpec {

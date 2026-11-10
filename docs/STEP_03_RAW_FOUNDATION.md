@@ -10,50 +10,54 @@ Create a decoder interface so the project is not permanently tied to one library
 
 ### Implemented decoder
 
-The default `RawlerDecoder` uses [rawler 0.8 / dnglab](https://github.com/dnglab/dnglab).
-Its pure-Rust backend supports modern compressed Fujifilm RAF and Canon CR2/CR3,
-including C-RAW, while returning sensor mosaics rather than developed display RGB.
-Legacy `RawloaderDecoder`, `RawLoaderDecoder`, and `RawloaderAdapter` names alias
-the new default, so existing callers and persisted graph identifiers do not change.
+The default `FlashRawDecoder` uses [FlashRaw 0.1.1](https://github.com/ybouane/flashraw).
+RAW nodes and the native desktop share this sensor-only adapter. The old
+`RawlerDecoder`, `RawloaderDecoder`, `RawLoaderDecoder`, and `RawloaderAdapter`
+names remain source-compatible aliases; persisted node identifiers and frame
+schemas are unchanged. The rawler and rawloader dependencies and fallback are removed.
 
-Compared alternatives: LibRaw provides broad camera coverage but adds a native
-library/FFI build dependency; RawSpeed also needs a native integration. Rawler fits
-the existing Rust sensor-data boundary with less integration overhead.
+FlashRaw returns unnormalized `RawF32` sensor samples, preserving the decoded
+sensor scale and floating-point negatives/highlights rather than quantizing float RAWs.
+DNG opcode application is disabled, and corruption handling is strict: broken
+sensor data fails instead of being silently zero-filled. Demosaic, black-level
+subtraction, white balance, and color development remain graph operations.
+The build enables parallel CPU/SIMD decoding, not FlashRaw GPU development,
+ICC processing, or preview substitution for unsupported sensor codecs.
 
-Encoded-size and existing container-header limits remain enforced. A dummy sensor
-decode validates actual dimensions/components before pixel decompression, including
-CR3 and TIFFs whose primary EXIF dimensions describe a preview. The vendor parser
-is not a sandbox: these limits do not bound every metadata allocation.
+Encoded-size and existing container-header limits remain enforced. File reads
+are bounded even if the file grows after inspection. FlashRaw's metadata-only
+`frame_info` validates actual sensor dimensions/components before pixel
+decompression, including CR3 and TIFFs whose primary EXIF describes a preview.
+Decode options also receive explicit sample/dimension limits, and decoded
+buffers are validated again. The vendor parser is not a sandbox: these limits
+do not bound every metadata allocation.
 
-A narrow fallback to rawloader remains when RAF dummy decoding panics: rawler 0.8
-accesses uninitialized pixels on rotated legacy Fuji Super CCD sensors (reproduced
-with the FinePix S5000 fixture). Remove this fallback after an upstream fix.
-Unsupported non-mosaic/extra-channel sensors still return typed errors.
-Spatial black levels are averaged into the existing RGB channel schema (including
-both green sites); spatially varying correction and sensor active-area cropping
-are not newly implemented. Camera matrices use supplied D65 calibration, or a
-deterministically selected supplied illuminant; none are fabricated.
+Unsupported non-mosaic/extra-channel sensors return typed errors. Repeating
+black levels tile over the CFA and are averaged into the existing RGB channel
+schema (including both green sites). Per-row/column black deltas are rejected
+because the current frame schema cannot represent them. Spatially varying
+correction and sensor active-area cropping are not newly implemented.
+Camera matrices use supplied D65 calibration, or a deterministically selected
+supplied illuminant; none are fabricated. Camera dimensions describe the sensor,
+not an embedded preview.
 
-Regression corpus: CC0 X-T4 lossless-compressed X-Trans RAF, EOS Kiss F CR2,
-EOS-1D X Mark III CR3 RAW and C-RAW, plus the existing Nikon/Sony/legacy Fuji files.
+Regression coverage includes synthetic integer/float DNG sensor values, strict
+truncation rejection, resource limits, CFA alignment/black-level repeats, plus
+seven licensed camera files: Nikon D70s NEF, Sony ILCE-7S ARW, legacy Fuji S5000
+RAF, X-T4 lossless X-Trans RAF, EOS Kiss F CR2, and EOS-1D X Mark III CR3 RAW/C-RAW.
 This establishes those specific fixtures, not camera-wide compatibility. Run:
 
 ```sh
 python3 scripts/validate_image_dataset.py
 cargo test --locked -p rawweave-raw --all-targets
+cargo test --locked --workspace --all-targets --all-features
+cargo test --locked --manifest-path apps/desktop-gpui/Cargo.toml --workspace
 ```
 
-**Licensing:** rawler is LGPL-2.1 (not MIT like the workspace).
-Distributing linked executables requires satisfying its license, including applicable
-source and relinking requirements for static linking. See its
-[license](https://github.com/dnglab/dnglab/blob/main/rawler/LICENSE).
-The Rust adapter does not change the dependency's license.
-
-Validation: the new camera regression failed first with rawloader's unsupported
-X-T4 error, then passed with rawler. Root workspace tests (341) and clippy,
-Tauri check/tests (82 passed, 2 ignored) and clippy, GPUI workspace tests (46)
-and application clippy, root formatting, and the 15-file checksum validator passed.
-No native display/E2E or image-quality equivalence claim is made by these decoder tests.
+**Licensing:** FlashRaw is dual-licensed MIT OR Apache-2.0. See its
+[license files](https://github.com/ybouane/flashraw).
+Decoder/session tests do not establish native GPU pixels, native file portals,
+image-quality equivalence, or performance improvements.
 
 The decoder should expose:
 

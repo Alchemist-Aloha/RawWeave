@@ -67,7 +67,8 @@ application core.
 
 ## Getting started
 
-Prerequisites: Rust 1.89 or newer and the native GPUI platform dependencies.
+Prerequisites: Rust 1.99.1 (pinned in `rust-toolchain.toml`) and the native GPUI
+platform dependencies. Rustup installs the pinned compiler, rustfmt, and Clippy.
 On Linux, use a working X11/Wayland session, Vulkan driver, fonts, and a desktop
 file-picker portal. Node.js, pnpm, WebKitGTK, and a Vite server are not needed for
 the default desktop build.

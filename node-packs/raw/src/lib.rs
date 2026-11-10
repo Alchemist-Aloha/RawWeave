@@ -12,7 +12,7 @@ use rawweave_node_api::{
     PortDescriptor, Value,
 };
 use rawweave_raw::{
-    CfaColor, LensProfile, Mosaic, RawDecoder, RawError, RawFrame, RawloaderDecoder,
+    CfaColor, FlashRawDecoder, LensProfile, Mosaic, RawDecoder, RawError, RawFrame,
 };
 
 const DECODE: &str = "raw.decode";
@@ -957,9 +957,9 @@ pub fn register_nodes_with_decoder_instance<D: RawDecoder + 'static>(
     register_nodes_with_decoder(registry, Arc::new(decoder))
 }
 
-/// Register RAW nodes with the default rawler adapter (legacy type name retained).
+/// Register RAW nodes with the default FlashRaw sensor decoder.
 pub fn register_nodes(registry: &mut NodeRegistry) -> Result<(), rawweave_node_api::RegistryError> {
-    register_nodes_with_decoder(registry, Arc::new(RawloaderDecoder::default()))
+    register_nodes_with_decoder(registry, Arc::new(FlashRawDecoder::default()))
 }
 
 /// Node pack containing the initial RAW pipeline stages.
@@ -970,7 +970,7 @@ pub struct RawNodePack {
 impl Default for RawNodePack {
     fn default() -> Self {
         Self {
-            decoder: Arc::new(RawloaderDecoder::default()),
+            decoder: Arc::new(FlashRawDecoder::default()),
         }
     }
 }

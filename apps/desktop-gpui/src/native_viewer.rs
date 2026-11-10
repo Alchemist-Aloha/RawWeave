@@ -958,21 +958,19 @@ impl Viewers {
                     this.wipe_drag = false;
                 }),
             )
-            .on_scroll_wheel(
-                cx.listener(move |this, event: &ScrollWheelEvent, window, cx| {
-                    let index = if this.model.mode.overlay() {
-                        this.active
-                    } else {
-                        index
-                    };
-                    this.adjust_zoom(
-                        index,
-                        (f32::from(event.delta.pixel_delta(px(20.0)).y) * 0.002).exp(),
-                        window,
-                        cx,
-                    );
-                }),
-            )
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                let index = if this.model.mode.overlay() {
+                    this.active
+                } else {
+                    index
+                };
+                this.adjust_zoom(
+                    index,
+                    (f32::from(event.delta.pixel_delta(px(20.0)).y) * 0.002).exp(),
+                    window,
+                    cx,
+                );
+            }))
     }
     /// How close to the wipe edge a press counts as grabbing it, in pixels.
     const WIPE_GRAB: f32 = 12.0;

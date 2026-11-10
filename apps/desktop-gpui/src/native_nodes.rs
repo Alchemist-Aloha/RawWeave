@@ -231,7 +231,7 @@ impl Editor {
                         .overflow_y_scroll()
                         // Fields and helper gestures must never start a node drag or canvas zoom.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(self.parameter_references(node.id.as_ref(), cx))
                         .when(image_node, |view| view.child(self.geometry.clone()))
                         .when(!self.fields.is_empty(), |view| {

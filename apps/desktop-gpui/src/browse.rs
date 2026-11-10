@@ -5,7 +5,7 @@
 
 use crate::PreviewFrame;
 use rawweave_image::{Dimensions, Image};
-use rawweave_raw::{RawDecodeLimits, RawloaderDecoder};
+use rawweave_raw::{FlashRawDecoder, RawDecodeLimits};
 use std::path::{Path, PathBuf};
 
 /// Ordinary image extensions the editor can open.
@@ -151,7 +151,7 @@ pub fn thumbnail(path: &Path) -> Result<PreviewFrame, String> {
 
 fn embedded_preview_image(path: &Path) -> Result<Image, String> {
     let bytes = crate::bounded_read(path, RawDecodeLimits::default().max_input_bytes)?;
-    let frame = RawloaderDecoder::default()
+    let frame = FlashRawDecoder::default()
         .decode(&bytes)
         .map_err(|error| error.to_string())?;
     let preview = frame

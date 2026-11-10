@@ -2,6 +2,7 @@
 name = "rawweave-external-host"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
@@ -11,5 +12,5 @@ rawweave-node-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tempfile = "3"
+tempfile = "3.27.0"
 thiserror.workspace = true
