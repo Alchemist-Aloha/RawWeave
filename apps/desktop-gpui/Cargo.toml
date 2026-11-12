@@ -10,7 +10,10 @@ members = ["vendor/gpui-flow"]
 resolver = "2"
 
 [features]
-default = ["native"]
+default = ["native", "heic"]
+# HEIC/HEIF stills through the system libheif; build without it via
+# --no-default-features --features native.
+heic = ["rawweave-batch/heic"]
 native = ["dep:gpui-kit", "dep:gpui-flow", "dep:image", "dep:smallvec"]
 ui-tests = ["native", "gpui-kit/test-support"]
 

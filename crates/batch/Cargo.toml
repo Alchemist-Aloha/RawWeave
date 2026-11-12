@@ -21,6 +21,11 @@ bytemuck.workspace = true
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff"] }
 png = "0.18.1"
 exr = "1.74.3"
+libheif-rs = { workspace = true, optional = true }
+
+[features]
+# Decode HEIC/HEIF stills; links the system libheif with an HEVC decoder plugin.
+heic = ["dep:libheif-rs"]
 
 [dev-dependencies]
 tempfile = "3.27.0"

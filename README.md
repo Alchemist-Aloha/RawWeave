@@ -71,7 +71,10 @@ Prerequisites: Rust 1.99.1 (pinned in `rust-toolchain.toml`) and the native GPUI
 platform dependencies. Rustup installs the pinned compiler, rustfmt, and Clippy.
 On Linux, use a working X11/Wayland session, Vulkan driver, fonts, and a desktop
 file-picker portal. Node.js, pnpm, WebKitGTK, and a Vite server are not needed for
-the default desktop build.
+the default desktop build. HEIC/HEIF support links the system libheif (≥ 1.17, with an
+HEVC decoder plugin such as libde265; e.g. `libheif` on Arch, `libheif-dev` on
+Debian/Ubuntu). Build without it with `--no-default-features --features native` for the
+desktop app; root `--all-features` gates also enable it.
 
 ```sh
 cargo run --locked --manifest-path apps/desktop-gpui/Cargo.toml -p rawweave-gpui -- \

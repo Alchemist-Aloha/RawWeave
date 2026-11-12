@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// Ordinary image extensions the editor can open.
 pub const IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif", "avif", "jxl",
+    "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "gif", "avif", "jxl", "heic", "heif", "hif",
 ];
 /// RAW extensions the decoder boundary claims.
 pub const RAW_EXTENSIONS: &[&str] = &[
@@ -223,6 +223,7 @@ mod tests {
     fn extension_claims_and_media_codes_stay_in_one_place() {
         assert!(is_raw(Path::new("/a/a.RW2")));
         assert!(is_supported(Path::new("x.JPEG")));
+        assert!(is_supported(Path::new("IMG_0001.HEIC")) && !is_raw(Path::new("x.heif")));
         assert!(!is_supported(Path::new("x.psd")));
         assert_eq!(media_code(Path::new("x.cr3")).as_deref(), Some("CR3"));
         assert_eq!(media_code(Path::new("x.psd")), None);
@@ -236,6 +237,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "broken.jpg");
         assert!(thumbnail(&path).is_err());
+    }
+
+    #[cfg(feature = "heic")]
+    #[test]
+    fn heic_files_open_and_thumbnail_as_ordinary_images() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-data/images/common/synthetic-gradient-8bit.heic");
+        let crate::Source::Ordinary(image) = crate::Source::open(&path).unwrap() else {
+            panic!("HEIC must open as an ordinary source")
+        };
+        assert_eq!(image.dimensions(), Dimensions::new(64, 32));
+        assert_eq!(
+            thumbnail(&path).unwrap().dimensions,
+            Dimensions::new(64, 32)
+        );
     }
 
     // Encodes a real file, so it needs the feature that links the image codec.

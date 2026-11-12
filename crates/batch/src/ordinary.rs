@@ -74,6 +74,9 @@ pub enum OrdinaryDecodeError {
 /// without allocating the final image buffer.
 pub fn decode_ordinary_bytes(bytes: &[u8]) -> Result<image::DynamicImage, OrdinaryDecodeError> {
     validate_encoded_size(bytes.len())?;
+    if is_heif(bytes) {
+        return decode_heif(bytes);
+    }
 
     let mut header_reader = image_reader(bytes)?;
     header_reader.limits(image::Limits::no_limits());
@@ -87,6 +90,99 @@ pub fn decode_ordinary_bytes(bytes: &[u8]) -> Result<image::DynamicImage, Ordina
     reader
         .decode()
         .map_err(|error| OrdinaryDecodeError::Decode(error.to_string()))
+}
+
+/// Whether the bytes are an ISO-BMFF HEIF/HEIC still (`ftyp` box with a HEIF brand).
+fn is_heif(bytes: &[u8]) -> bool {
+    bytes.get(4..8) == Some(b"ftyp".as_slice())
+        && bytes.get(8..12).is_some_and(|brand| {
+            matches!(
+                brand,
+                b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+            )
+        })
+}
+
+#[cfg(not(feature = "heic"))]
+fn decode_heif(_bytes: &[u8]) -> Result<image::DynamicImage, OrdinaryDecodeError> {
+    Err(OrdinaryDecodeError::Format(
+        "HEIC/HEIF support is not built in; rebuild rawweave-batch with the `heic` feature"
+            .to_owned(),
+    ))
+}
+
+/// Decode the primary HEIF image with libheif, applying its rotation/mirroring.
+///
+/// Dimensions are validated from the header before decoding and again after the
+/// container's transformations; ICC/nclx color profiles are not interpreted, matching
+/// the JPEG path (pixels are treated as sRGB-coded).
+#[cfg(feature = "heic")]
+fn decode_heif(bytes: &[u8]) -> Result<image::DynamicImage, OrdinaryDecodeError> {
+    use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+
+    let header = |error: libheif_rs::HeifError| OrdinaryDecodeError::Header(error.to_string());
+    let decode = |error: libheif_rs::HeifError| OrdinaryDecodeError::Decode(error.to_string());
+    // Header dimensions are validated before decode; libheif's own default
+    // security limits stay in force (adjusting them needs libheif >= 1.19).
+    let context = HeifContext::read_from_bytes(bytes).map_err(header)?;
+    let handle = context.primary_image_handle().map_err(header)?;
+    validate_dimensions(handle.width(), handle.height())?;
+    let high_bit_depth = handle.luma_bits_per_pixel() > 8;
+    let chroma = match (high_bit_depth, cfg!(target_endian = "little")) {
+        (false, _) => RgbChroma::Rgba,
+        (true, true) => RgbChroma::HdrRgbaLe,
+        (true, false) => RgbChroma::HdrRgbaBe,
+    };
+    let image = LibHeif::new()
+        .decode(&handle, ColorSpace::Rgb(chroma), None)
+        .map_err(decode)?;
+    let (width, height) = (image.width(), image.height());
+    let pixel_count = validate_dimensions(width, height)?;
+    let planes = image.planes();
+    let plane = planes
+        .interleaved
+        .ok_or_else(|| OrdinaryDecodeError::Decode("libheif returned no RGBA plane".into()))?;
+    let row_samples = (width as usize)
+        .checked_mul(4)
+        .ok_or(OrdinaryDecodeError::PixelBufferLength)?;
+    let sample_bytes = if high_bit_depth { 2 } else { 1 };
+    let row_bytes = row_samples
+        .checked_mul(sample_bytes)
+        .ok_or(OrdinaryDecodeError::PixelBufferLength)?;
+    let rows = (0..height as usize).map(|row| {
+        let start = row.checked_mul(plane.stride)?;
+        plane.data.get(start..start.checked_add(row_bytes)?)
+    });
+    if !high_bit_depth {
+        let mut samples = Vec::with_capacity(pixel_count * 4);
+        for row in rows {
+            samples.extend_from_slice(row.ok_or(OrdinaryDecodeError::PixelBufferLength)?);
+        }
+        return image::RgbaImage::from_raw(width, height, samples)
+            .map(image::DynamicImage::ImageRgba8)
+            .ok_or(OrdinaryDecodeError::PixelBufferLength);
+    }
+    // libheif keeps HDR samples at their coded depth (e.g. 10 bits); rescale to 16.
+    let bits = u32::from(plane.bits_per_pixel.clamp(9, 16));
+    let max = f64::from((1_u32 << bits) - 1);
+    let mut samples = Vec::with_capacity(pixel_count * 4);
+    for row in rows {
+        for pair in row
+            .ok_or(OrdinaryDecodeError::PixelBufferLength)?
+            .as_chunks::<2>()
+            .0
+        {
+            let value = if cfg!(target_endian = "little") {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            };
+            samples.push((f64::from(value).min(max) / max * 65535.0).round() as u16);
+        }
+    }
+    image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(width, height, samples)
+        .map(image::DynamicImage::ImageRgba16)
+        .ok_or(OrdinaryDecodeError::PixelBufferLength)
 }
 
 /// Read and decode an ordinary image into RawWeave's bounded RGBA32F image.

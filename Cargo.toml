@@ -33,6 +33,8 @@ sha2 = "0.11.1"
 thiserror = "2.0.21"
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 flashraw = { version = "0.1.1", default-features = false, features = ["rayon", "simd"] }
+# HEIC/HEIF through the system libheif (>= 1.17); only built with rawweave-batch/heic.
+libheif-rs = { version = "3.0.0", default-features = false, features = ["v1_17"] }
 rawweave-core = { path = "crates/core" }
 rawweave-image = { path = "crates/image" }
 rawweave-rendering = { path = "crates/rendering" }

@@ -210,6 +210,32 @@
       "source_page": "https://github.com/lunapaint/pngsuite",
       "license": "PngSuite permissive license",
       "license_url": "https://github.com/lunapaint/pngsuite/blob/main/LICENSE"
+    },
+    {
+      "path": "common/synthetic-gradient-8bit.heic",
+      "kind": "common",
+      "format": "HEIC",
+      "dimensions": [64, 32],
+      "coverage": ["HEIC", "RGB", "8-bit", "lossless"],
+      "byte_size": 2048,
+      "sha256": "7100b36217f8572e5ac59f88756da1b9da6a82f6e37004e12cef81af0c8296ff",
+      "download_url": null,
+      "source_page": "Generated for RawWeave: red = x/63, green = y/31, blue = 128/255 from an 8-bit PNG; encoded with libheif heif-enc 1.23.7 (x265)",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/"
+    },
+    {
+      "path": "common/synthetic-gradient-10bit.heic",
+      "kind": "common",
+      "format": "HEIC",
+      "dimensions": [64, 32],
+      "coverage": ["HEIC", "YCbCr 4:4:4", "10-bit"],
+      "byte_size": 743,
+      "sha256": "7a90546f90d3812159805103f4bb3a22e6c0dded5659636999c98b397dcfbb88",
+      "download_url": null,
+      "source_page": "Generated for RawWeave: red = x/63, green = y/31, blue = 32896/65535 from a 16-bit PNG; encoded with libheif heif-enc 1.23.7 (x265)",
+      "license": "CC0-1.0",
+      "license_url": "https://creativecommons.org/publicdomain/zero/1.0/"
     }
   ]
 }

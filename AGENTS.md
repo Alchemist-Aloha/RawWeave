@@ -109,6 +109,9 @@ cargo test --locked --workspace --all-targets --all-features
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
+The `--all-features` gates build `rawweave-batch/heic`, which links the system libheif
+(≥ 1.17 with an HEVC decoder plugin).
+
 ### Native GPUI desktop
 
 GPUI is the only desktop target, but is not yet feature-equivalent to the removed

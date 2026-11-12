@@ -19,7 +19,16 @@ Release build and launch:
 ./scripts/run-rawweave.sh
 ```
 
-These scripts require neither pnpm nor a Tauri/WebKitGTK runtime.
+These scripts require neither pnpm nor a Tauri/WebKitGTK runtime. The default `heic`
+feature links the system libheif (≥ 1.17 with an HEVC decoder plugin); build with
+`--no-default-features --features native` where it is unavailable.
+
+HEIC/HEIF (`.heic`, `.heif`, `.hif`) opens, browses and batches as an ordinary image:
+the primary image is decoded by libheif with its rotation/mirroring applied, 8-bit and
+10/12-bit stills are supported, and dimensions are validated before decoding. Like
+JPEG, embedded ICC/nclx color profiles are not interpreted, so Display P3 HEICs (most
+phone photos) are treated as sRGB-coded and display slightly desaturated. Depth maps,
+auxiliary images, image sequences and Live Photo motion are ignored.
 
 ## Languages
 

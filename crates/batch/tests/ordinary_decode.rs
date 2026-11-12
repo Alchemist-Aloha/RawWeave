@@ -93,3 +93,60 @@ fn ordinary_decode_rejects_encoded_payloads_above_the_byte_bound() {
         OrdinaryDecodeError::EncodedBytesTooLarge { .. }
     ));
 }
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-data/images/common")
+        .join(name)
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn heic_files_decode_through_the_ordinary_path() {
+    use rawweave_image::ColorDomain;
+    // Synthetic gradient: red = x / 63, green = y / 31, blue = 128 / 255.
+    for (name, tolerance) in [
+        ("synthetic-gradient-8bit.heic", 1.0 / 255.0),
+        ("synthetic-gradient-10bit.heic", 0.01),
+    ] {
+        let image = rawweave_batch::decode_ordinary_file(&fixture(name))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(
+            image.dimensions(),
+            rawweave_image::Dimensions::new(64, 32),
+            "{name}"
+        );
+        assert_eq!(image.color_domain(), ColorDomain::Srgb, "{name}");
+        for (x, y) in [(0_u32, 0_u32), (63, 0), (0, 31), (63, 31), (21, 10)] {
+            let pixel = image.pixels()[(y * 64 + x) as usize];
+            let expected = [x as f32 / 63.0, y as f32 / 31.0, 128.0 / 255.0, 1.0];
+            for channel in 0..4 {
+                assert!(
+                    (pixel[channel] - expected[channel]).abs() <= tolerance + 1e-6,
+                    "{name} ({x}, {y}) channel {channel}: {pixel:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "heic")]
+#[test]
+fn malformed_heic_is_rejected_without_panicking() {
+    let mut bytes = std::fs::read(fixture("synthetic-gradient-8bit.heic")).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    assert!(rawweave_batch::decode_ordinary_bytes(&bytes).is_err());
+    let mut corrupt = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic".to_vec();
+    corrupt.extend_from_slice(&[0xff; 64]);
+    assert!(rawweave_batch::decode_ordinary_bytes(&corrupt).is_err());
+}
+
+#[cfg(not(feature = "heic"))]
+#[test]
+fn heic_without_the_feature_says_how_to_enable_it() {
+    let bytes = std::fs::read(fixture("synthetic-gradient-8bit.heic")).unwrap();
+    let error = rawweave_batch::decode_ordinary_bytes(&bytes)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("heic"), "{error}");
+}
