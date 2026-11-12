@@ -5993,6 +5993,7 @@ dependencies = [
 name = "rawweave-pro-tools"
 version = "0.1.0"
 dependencies = [
+ "rawweave-color",
  "rawweave-image",
  "rawweave-node-api",
 ]
