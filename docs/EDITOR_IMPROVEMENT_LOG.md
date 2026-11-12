@@ -492,3 +492,17 @@ Verification: `cargo test --locked --manifest-path apps/desktop-gpui/Cargo.toml 
 Running-app verification: X11 on the local Hyprland desktop, NVIDIA GeForce GTX 1070/NVIDIA, `software=false`, licensed 1349×2023 portrait. Simplified and Traditional Chinese controls, node categories/names and the image were visibly displayed without missing glyphs. Captures: `/tmp/rawweave-i18n-smoke.png` and `/tmp/rawweave-i18n-traditional.png`. Separate temporary XDG preference directories avoided changing the user's saved workspace. This verifies Linux's installed Noto CJK fallback, not glyph coverage on other operating systems.
 
 Boundaries: engine/OS/provider diagnostic payloads, user data and technical identifiers retain their source language. Unknown extension strings fall back to their source text. Other languages were rendered through headless UI regressions, not individually inspected in OS screenshots; translations still benefit from native-speaker review. No OS file-portal regression or performance benchmark was needed for this presentation-only change, and the release installer was not rebuilt.
+
+## Browse/Batch audit fixes
+
+Problem: Batch controls could reach dead ends, and Browse leaked textures/mislabelled failures.
+Evidence (code-confirmed, regressions failed before the fix):
+- After a preflight refusal the unstarted engine was kept, so the next Run called `resume_run` (`NotRunning`) instead of rebuilding the job. Clear was disabled whenever any job existed, so the queue stayed stuck even after a finished run.
+- Pause disabled Run (the poll loop keeps `batch_polling` set while paused), so a paused queue could not resume.
+- Re-listing a folder dropped thumbnail `Arc`s without `window.drop_image`, keeping up to 2,000 atlas entries per folder resident.
+- `scan_folder` stopped at 2,000 entries in directory order before sorting, while the status claimed "the first 2,000".
+- Any thumbnail failure, including a corrupt JPEG, read "no embedded preview".
+Change: preflight refusal keeps only the snapshot; Clear is disabled only while a started job has work; Run resumes and Pause disables while paused; polling stops without an active job. Browse releases old thumbnails, sorts before truncating, labels ordinary decode failures "unreadable" (new catalog entry, 10 languages) and double-click develops a frame.
+Measurement/test: new headless UI regressions (`a_preflight_refusal_leaves_the_queue_editable_and_rerunnable`, Clear after a finished run) and `a_truncated_listing_keeps_the_first_names_not_directory_order` failed before and pass after. GPUI 59 lib + 24 headless UI tests, scoped Clippy and fmt pass.
+Files: `apps/desktop-gpui/src/main.rs`, `browse.rs`, `ui_tests.rs`, `assets/i18n/shell.json`.
+Remaining concern: no running-window verification of double-click or pause/resume; the paused Run button reuses the "Run queue" label because no "Resume" string is catalogued. Re-running a finished queue reprocesses every item (outputs get collision suffixes).

@@ -2193,7 +2193,10 @@ impl Editor {
         let generation = self.browse_generation;
         self.browse_dir = Some(dir.clone());
         self.browse_entries.clear();
-        self.browse_thumbnails.clear();
+        // Release the previous folder's atlas entries; dropping the Arc alone keeps them resident.
+        for (image, _) in std::mem::take(&mut self.browse_thumbnails).into_values() {
+            let _ = window.drop_image(image);
+        }
         self.browse_missing_thumbnails.clear();
         self.browse_selected = None;
         self.status = message(
@@ -2449,8 +2452,10 @@ impl Editor {
                 self.batch_diagnostics = report.diagnostics.clone();
                 if report.has_errors() {
                     self.batch_status = "Preflight found errors; fix them before running".into();
+                    // Keep only the snapshot: an unstarted engine cannot be resumed, so the
+                    // next Run must rebuild the job from the corrected queue/settings.
                     self.batch_snapshot = engine.snapshot().ok();
-                    self.batch_job = Some(Arc::new(engine));
+                    self.batch_job = None;
                     cx.notify();
                     return;
                 }
@@ -2470,6 +2475,15 @@ impl Editor {
         self.batch_job = Some(Arc::new(engine));
         self.batch_status = tr(locale, "Running…").into();
         self.poll_batch(window, cx);
+    }
+    fn batch_paused(&self) -> bool {
+        self.batch_snapshot
+            .as_ref()
+            .is_some_and(|job| job.state == rawweave_batch::BatchState::Paused)
+    }
+    /// A started job that still has work: the queue must not be cleared under it.
+    fn batch_active(&self) -> bool {
+        self.batch_job.is_some() && !self.batch_finished()
     }
     fn batch_finished(&self) -> bool {
         self.batch_snapshot
@@ -2504,7 +2518,7 @@ impl Editor {
                     .update_in(cx, |this, _, cx| {
                         this.refresh_batch();
                         cx.notify();
-                        let running = !this.batch_finished();
+                        let running = this.batch_active();
                         if !running {
                             this.batch_polling = false;
                         }
@@ -2602,6 +2616,7 @@ impl Editor {
                 let thumbnail = self.browse_thumbnails.get(&entry.path).cloned();
                 let missing = self.browse_missing_thumbnails.contains(&entry.path);
                 let has_thumbnail = thumbnail.is_some();
+                let raw = entry.raw;
                 let path = entry.path.clone();
                 // Dimensions when they are known; the encoded size otherwise, so a
                 // frame with no preview still prints a measured fact about itself.
@@ -2623,8 +2638,11 @@ impl Editor {
                     .gap_1()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(t::BENCH_HOVER)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.browse_selected = Some(path.clone());
+                        if event.click_count() >= 2 {
+                            this.develop_selected(window, cx);
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -2650,8 +2668,10 @@ impl Editor {
                                         .text_size(t::Face::EdgeCode.size())
                                         .text_color(rgb(t::BENCH_INK_DIM))
                                         .text_center()
-                                        .child(t::code(if missing {
+                                        .child(t::code(if missing && raw {
                                             tr(locale, "no embedded preview")
+                                        } else if missing {
+                                            tr(locale, "unreadable")
                                         } else {
                                             "reading"
                                         })),
@@ -2798,6 +2818,7 @@ impl Editor {
         let locale = self.workspace.locale;
         let progress = self.batch_snapshot.as_ref().map(batchqueue::progress);
         let job = self.batch_job.clone();
+        let paused = self.batch_paused();
         let output_dir = self.batch_settings.output_dir.display().to_string();
         let rows = self
             .batch_snapshot
@@ -2975,7 +2996,7 @@ impl Editor {
                         Button::new("batch-clear")
                             .small()
                             .label(tr(locale, "Clear"))
-                            .disabled(self.batch_items.is_empty() || job.is_some())
+                            .disabled(self.batch_items.is_empty() || self.batch_active())
                             .on_click(cx.listener(move |this, _, _, cx| this.clear_queue(cx))),
                     ),
             )
@@ -3023,16 +3044,16 @@ impl Editor {
                     .child(
                         Button::new("batch-run")
                             .small()
-                            .label(if self.batch_polling { tr(locale, "Running…") } else { tr(locale, "Run queue") })
+                            .label(if self.batch_polling && !paused { tr(locale, "Running…") } else { tr(locale, "Run queue") })
                             .primary()
-                            .disabled(self.batch_items.is_empty() || self.batch_polling)
+                            .disabled(self.batch_items.is_empty() || (self.batch_polling && !paused))
                             .on_click(cx.listener(move |this, _, window, cx| this.batch_run(window, cx))),
                     )
                     .child(
                         Button::new("batch-pause")
                             .small()
                             .label(tr(locale, "Pause"))
-                            .disabled(!self.batch_polling)
+                            .disabled(!self.batch_polling || paused)
                             .on_click(cx.listener(move |this, _, _, cx| this.batch_pause(cx))),
                     )
                     .child(

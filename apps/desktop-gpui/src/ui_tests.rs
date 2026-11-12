@@ -1039,4 +1039,45 @@ fn a_queued_frame_runs_through_the_ui_and_writes_its_output_file(cx: &mut TestAp
     assert_eq!(progress.failed, 0, "status: {status}");
     assert_eq!(progress.completed, 1, "status: {status}");
     assert!(progress.is_finished(), "status: {status}");
+    // A finished queue can be cleared; Clear must not stay disabled after a run.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("batch-clear", cx);
+        window.render_frame(cx);
+        assert!(editor.read(cx).batch_items.is_empty());
+        assert!(editor.read(cx).batch_job.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_preflight_refusal_leaves_the_queue_editable_and_rerunnable(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    let out = tempfile::tempdir().unwrap();
+    let missing = out.path().join("missing.png");
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.session.editor.reset_ordinary_image_graph().unwrap();
+            editor.batch_settings.output_dir = out.path().to_path_buf();
+            editor.batch_settings.format = rawweave_batch::OutputFormat::Png;
+            editor.extend_queue(vec![super::batchqueue::queued_item(0, &missing)]);
+            editor.set_mode(super::WorkspaceMode::Batch, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("batch-run", cx);
+        window.render_frame(cx);
+        let state = editor.read(cx);
+        assert!(
+            !state.batch_diagnostics.is_empty(),
+            "the missing source is reported"
+        );
+        assert!(
+            state.batch_job.is_none(),
+            "an unstarted engine must not be kept, or Run tries to resume it"
+        );
+        window.click("batch-clear", cx);
+        window.render_frame(cx);
+        assert!(editor.read(cx).batch_items.is_empty());
+    })
+    .unwrap();
 }

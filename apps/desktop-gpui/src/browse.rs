@@ -70,6 +70,7 @@ pub fn media_code(path: &Path) -> Option<String> {
 ///
 /// Subfolders are not walked: the sheet shows what this folder holds, and a
 /// bounded count keeps a huge directory from building an unbounded element tree.
+/// The whole folder is listed (paths only) so truncation keeps the first names.
 pub fn scan_folder(dir: &Path) -> Result<FolderScan, String> {
     let reader = std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let mut scan = FolderScan::default();
@@ -78,10 +79,6 @@ pub fn scan_folder(dir: &Path) -> Result<FolderScan, String> {
         let path = entry.path();
         if !path.is_file() || !is_supported(&path) {
             continue;
-        }
-        if scan.entries.len() >= MAX_BROWSE_ENTRIES {
-            scan.truncated = true;
-            break;
         }
         let Ok(metadata) = entry.metadata() else {
             continue;
@@ -105,6 +102,9 @@ pub fn scan_folder(dir: &Path) -> Result<FolderScan, String> {
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
     });
+    // Truncate after sorting so "the first N" means by name, not directory order.
+    scan.truncated = scan.entries.len() > MAX_BROWSE_ENTRIES;
+    scan.entries.truncate(MAX_BROWSE_ENTRIES);
     Ok(scan)
 }
 
@@ -201,6 +201,22 @@ mod tests {
         assert_eq!(byte_label(24_500_000), "24.5 MB");
         assert_eq!(byte_label(4_200_000_000), "4.2 GB");
         assert!(scan_folder(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_truncated_listing_keeps_the_first_names_not_directory_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_BROWSE_ENTRIES {
+            write(dir.path(), &format!("{index:05}.png"));
+        }
+        let scan = scan_folder(dir.path()).unwrap();
+        assert!(scan.truncated);
+        assert_eq!(scan.entries.len(), MAX_BROWSE_ENTRIES);
+        assert_eq!(scan.entries[0].name, "00000.png");
+        assert_eq!(
+            scan.entries[MAX_BROWSE_ENTRIES - 1].name,
+            format!("{:05}.png", MAX_BROWSE_ENTRIES - 1)
+        );
     }
 
     #[test]
