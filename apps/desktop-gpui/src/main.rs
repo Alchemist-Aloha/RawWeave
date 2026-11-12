@@ -32,7 +32,8 @@ use rawweave_gpui::export::ExportSettings;
 use rawweave_gpui::i18n::{Locale, message, tr};
 use rawweave_gpui::library::{drop_position, library_groups_localized, node_category};
 use rawweave_gpui::parameters::{
-    ParameterDraft, add_curve_point, curve_points, parameter_ux, remove_curve_point,
+    ParameterDraft, add_curve_point, curve_points, hit_curve_point, insert_curve_point,
+    parameter_ux, remove_curve_point,
 };
 use rawweave_gpui::workspace::{Workspace, WorkspaceMode, preferences_path};
 use rawweave_gpui::{

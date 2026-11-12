@@ -745,6 +745,111 @@ fn inline_curve_drag_edits_one_parameter_without_moving_node_and_undo_restores(
 }
 
 #[gpui_kit::test]
+fn curve_points_are_added_where_clicked_and_removed_with_the_mouse(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.add_library_node("core.curve", Some((10.0, 10.0)), window, cx);
+            editor
+                .session
+                .editor
+                .set_node_parameter(
+                    "node-0",
+                    "points",
+                    super::ParameterValue::String("0,0;0.5,0.5;1,1".into()),
+                )
+                .unwrap();
+            editor.rebuild_fields(window, cx);
+            editor.flow_state.update(cx, |state, _| {
+                state.viewport = gpui_flow::Viewport::default();
+            });
+            editor.flow.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.scroll(
+            "inline-node-controls",
+            gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -4.0)),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let points = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let editor = editor.read(cx);
+            let node = editor
+                .session
+                .editor
+                .graph()
+                .node(&super::CoreNodeId::from("node-0"))
+                .unwrap();
+            match node.parameters.get("points") {
+                Some(super::ParameterValue::String(text)) => {
+                    rawweave_gpui::parameters::curve_points(text, false).unwrap()
+                }
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    // Press and release at a plot fraction; (0, 0) is bottom-left.
+    let press = |button: gpui_kit::MouseButton,
+                 fraction: (f32, f32),
+                 clicks: usize,
+                 cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let plot = window.find(("curve-plot", 0usize)).bounds();
+            let position = gpui_kit::point(
+                plot.left() + plot.size.width * fraction.0,
+                plot.bottom() - plot.size.height * fraction.1,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseDownEvent {
+                    button,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: clicks,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::MouseUpEvent {
+                    button,
+                    position,
+                    modifiers: Default::default(),
+                    click_count: clicks,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    let history = cx.update(|cx| editor.read(cx).undo.len());
+    // Empty space: a new point exactly where the pointer is, in one undo step.
+    press(gpui_kit::MouseButton::Left, (0.25, 0.6), 1, cx);
+    let added = points(cx);
+    assert_eq!(added.len(), 4, "{added:?}");
+    assert!(
+        (added[1].0 - 0.25).abs() < 0.01 && (added[1].1 - 0.6).abs() < 0.01,
+        "{added:?}"
+    );
+    assert_eq!(cx.update(|cx| editor.read(cx).undo.len()), history + 1);
+    // Right-click on it removes it again.
+    press(gpui_kit::MouseButton::Right, (0.25, 0.6), 1, cx);
+    assert_eq!(points(cx).len(), 3);
+    // Double-click on the middle point removes it; endpoints refuse.
+    press(gpui_kit::MouseButton::Left, (0.5, 0.5), 2, cx);
+    assert_eq!(points(cx), vec![(0.0, 0.0), (1.0, 1.0)]);
+    press(gpui_kit::MouseButton::Right, (1.0, 1.0), 1, cx);
+    press(gpui_kit::MouseButton::Left, (0.0, 0.0), 2, cx);
+    assert_eq!(points(cx), vec![(0.0, 0.0), (1.0, 1.0)]);
+}
+
+#[gpui_kit::test]
 fn inline_crop_helper_applies_a_rectangle_atomically_and_keeps_ports_fixed(
     cx: &mut TestAppContext,
 ) {

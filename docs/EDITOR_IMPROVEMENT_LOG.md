@@ -506,3 +506,25 @@ Change: preflight refusal keeps only the snapshot; Clear is disabled only while 
 Measurement/test: new headless UI regressions (`a_preflight_refusal_leaves_the_queue_editable_and_rerunnable`, Clear after a finished run) and `a_truncated_listing_keeps_the_first_names_not_directory_order` failed before and pass after. GPUI 59 lib + 24 headless UI tests, scoped Clippy and fmt pass.
 Files: `apps/desktop-gpui/src/main.rs`, `browse.rs`, `ui_tests.rs`, `assets/i18n/shell.json`.
 Remaining concern: no running-window verification of double-click or pause/resume; the paused Run button reuses the "Run queue" label because no "Resume" string is catalogued. Re-running a finished queue reprocesses every item (outputs get collision suffixes).
+
+## Curve points with the mouse
+
+Problem: a press anywhere on a point-curve plot grabbed the nearest point, however far
+away, and moved it to the pointer; adding inserted at the midpoint of the widest gap
+and deleting needed the selected point plus a button.
+Evidence: new headless regression `curve_points_are_added_where_clicked_and_removed_with_the_mouse`
+failed before the change — clicking empty space at (0.25, 0.6) moved the middle point
+there instead of adding one (3 points, expected 4).
+Change: a press within 8px of a point selects and drags it; a press on empty space
+inserts a point at the pointer (between the endpoints, distinct input) and keeps
+dragging it, committed on release as one undo step; double-click or right-click on a
+point deletes it; endpoints refuse deletion. Handles are drawn larger (8px, selected
+10px). The hint reads "Click to add, drag to move, double-click or right-click to
+delete" in all ten languages. Buttons and exact text editing are unchanged.
+Measurement/test: pure `insert_curve_point`/`hit_curve_point` unit tests and the headless
+gesture test fail before and pass after; the existing drag/undo test still passes.
+GPUI 61 lib + 25 headless UI tests, scoped Clippy and fmt pass.
+Files: `apps/desktop-gpui/src/parameters.rs`, `native_nodes.rs`, `main.rs`, `ui_tests.rs`,
+`assets/i18n/shell.json`.
+Remaining concern: not verified in a running window; double-clicking empty space adds
+and then deletes a point (net no change, two undo entries); there is no hover highlight.

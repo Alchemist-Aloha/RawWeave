@@ -589,6 +589,44 @@ pub fn add_curve_point(text: &str, scalar: bool) -> Result<(String, usize), Stri
     points.insert(selected, next);
     Ok((serialize_points(&points)?, selected))
 }
+/// Insert a point at the clicked input/output, between the fixed endpoints.
+pub fn insert_curve_point(
+    text: &str,
+    scalar: bool,
+    x: f32,
+    y: f32,
+) -> Result<(String, usize), String> {
+    let mut points = curve_points(text, scalar)?;
+    if points.len() >= 4096 {
+        return Err("Curve display limit: 4096 points".into());
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return Err("Invalid curve point".into());
+    }
+    let index = points
+        .iter()
+        .position(|(input, _)| *input >= x)
+        .filter(|index| *index > 0 && points[*index].0 != x)
+        .ok_or("Add points between the endpoints, away from existing points")?;
+    points.insert(index, (x, y));
+    Ok((serialize_points(&points)?, index))
+}
+
+/// The point nearest `pointer` within `radius`, in the same (screen) units.
+pub fn hit_curve_point(
+    screen: impl IntoIterator<Item = (f32, f32)>,
+    pointer: (f32, f32),
+    radius: f32,
+) -> Option<usize> {
+    screen
+        .into_iter()
+        .enumerate()
+        .map(|(index, (x, y))| (index, (x - pointer.0).hypot(y - pointer.1)))
+        .filter(|(_, distance)| *distance <= radius)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
 pub fn remove_curve_point(text: &str, scalar: bool, index: usize) -> Result<String, String> {
     let mut points = curve_points(text, scalar)?;
     if index == 0 || index >= points.len().saturating_sub(1) {
@@ -757,6 +795,32 @@ mod tests {
         let image = transfer_points("core.levels", &values, false).unwrap();
         assert_eq!(image.first().unwrap().1, 0.0);
         assert_eq!(image.last().unwrap().1, 1.0);
+    }
+
+    #[test]
+    fn pointer_curve_tools_insert_where_clicked_and_hit_only_nearby_points() {
+        assert_eq!(
+            insert_curve_point("0,0;0.5,0.5;1,1", false, 0.25, 0.4).unwrap(),
+            ("0,0;0.25,0.4;0.5,0.5;1,1".into(), 1)
+        );
+        assert_eq!(
+            insert_curve_point("-5,-2;5,12", true, 2.0, 20.0).unwrap(),
+            ("-5,-2;2,20;5,12".into(), 1)
+        );
+        // Endpoints and existing inputs stay unique; values must be finite.
+        for x in [0.0, 0.5, 1.0, -0.1, 1.1] {
+            assert!(
+                insert_curve_point("0,0;0.5,0.5;1,1", false, x, 0.3).is_err(),
+                "{x}"
+            );
+        }
+        assert!(insert_curve_point("0,0;1,1", false, 0.5, f32::NAN).is_err());
+        // Screen-space hit testing: only a point within the radius counts.
+        let screen = [(0.0, 100.0), (50.0, 50.0), (100.0, 0.0)];
+        assert_eq!(hit_curve_point(screen, (53.0, 46.0), 8.0), Some(1));
+        assert_eq!(hit_curve_point(screen, (25.0, 75.0), 8.0), None);
+        assert_eq!(hit_curve_point(screen, (99.0, 2.0), 8.0), Some(2));
+        assert_eq!(hit_curve_point([], (0.0, 0.0), 8.0), None);
     }
 
     #[test]
