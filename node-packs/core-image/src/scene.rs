@@ -1,6 +1,7 @@
 //! Typed scene ports for operations whose linear-light meaning is well defined.
 use rawweave_color::{
-    MatrixWorkingSpaceTransform, SceneLinearRGB, SceneTransform, WorkingSpace, decode_srgb,
+    MatrixWorkingSpaceTransform, PreviewSampling, SceneLinearRGB, SceneTransform, WorkingSpace,
+    decode_srgb,
 };
 use rawweave_image::{ColorDomain, ColorMetadata, Dimensions, Image, Region};
 use rawweave_node_api::{
@@ -183,6 +184,48 @@ impl NodeInstance for CompatibleNode {
                 }
                 // Resize defines a new full-size grid, so the input preview sampling no longer applies.
                 SceneLinearRGB::new(target, pixels, scene.working_space()).map_err(color_error)?
+            }
+            "core.crop" => {
+                let x = integer_parameter(parameters, "x", 0)?;
+                let y = integer_parameter(parameters, "y", 0)?;
+                let width = integer_parameter(parameters, "width", 1)?;
+                let height = integer_parameter(parameters, "height", 1)?;
+                // Crop coordinates are full-resolution, whatever preview grid arrives.
+                let full = scene
+                    .sampling()
+                    .map_or(dimensions, |sampling| sampling.full_dimensions);
+                let crop = Region::new(x, y, width, height);
+                if width == 0 || height == 0 || !crop.is_inside(full) {
+                    return Err(NodeError::Message(format!(
+                        "crop region {crop:?} is outside scene dimensions {full:?}"
+                    )));
+                }
+                let sampling = scene.sampling().map(|sampling| PreviewSampling {
+                    full_dimensions: Dimensions::new(width, height),
+                    mip: sampling.mip,
+                });
+                let target = match sampling {
+                    Some(sampling) => sampling.dimensions().map_err(color_error)?,
+                    None => Dimensions::new(width, height),
+                };
+                let step = scene.sampling().map_or(1, |sampling| 1_u32 << sampling.mip);
+                let count = target
+                    .pixel_count()
+                    .map_err(|error| NodeError::Message(error.to_string()))?;
+                let mut pixels = Vec::with_capacity(count);
+                for row in 0..target.height {
+                    for column in 0..target.width {
+                        // Nearest preview sample to the cropped full-resolution site.
+                        let source_x = ((x + column * step) / step).min(dimensions.width - 1);
+                        let source_y = ((y + row * step) / step).min(dimensions.height - 1);
+                        pixels.push(scene.pixel(source_x, source_y).ok_or_else(|| {
+                            NodeError::Message("cannot crop an empty scene".into())
+                        })?);
+                    }
+                }
+                SceneLinearRGB::new(target, pixels, scene.working_space())
+                    .and_then(|cropped| cropped.with_sampling(sampling))
+                    .map_err(color_error)?
             }
             "core.color-matrix" => {
                 let (matrix, offsets) = matrix_parameters(parameters)?;

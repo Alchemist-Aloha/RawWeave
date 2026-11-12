@@ -274,3 +274,18 @@ pixels); the Nikon NEF sample (~340 pixels) did not change measurably. The other
 in the corpus have almost no clipped sites. Reconstruction added roughly 2–25 ms to
 decode + Highlight Reconstruction (75–445 ms total). These are smoke measurements,
 not camera-wide claims.
+
+### Demosaic and scene crop
+
+Demosaic's `algorithm` is `bilinear` (legacy) or `malvar` (Malvar–He–Cutler
+gradient-corrected linear interpolation). Malvar applies to Bayer sites at least two
+pixels from the border; the border and X-Trans/other CFAs keep the existing
+interpolation. On a synthetic neutral texture it more than halves the squared error
+of bilinear. Release timing on the corpus (best of 3, same host, demosaic only):
+Canon CR3 20 MP 208 → 232 ms full resolution, 27.5 → 28.8 ms at mip 2; Sony ARW
+54 → 60 ms. The default RAW graph uses `malvar`. No X-Trans-specific (Markesteijn)
+or AHD/AMaZE-class algorithm is implemented.
+
+Crop accepts `scene` as well as `image`. Coordinates stay in full-resolution pixels;
+a sampled preview is cropped on its own grid (nearest preview sample) and keeps its
+mip, and the result is a new whole frame.

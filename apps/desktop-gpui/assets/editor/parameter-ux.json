@@ -761,6 +761,20 @@
           "label": "Filmic"
         }
       ]
+    },
+    "raw.demosaic:algorithm": {
+      "name": "Demosaic Method",
+      "description": "Bilinear averages neighboring samples. Malvar adds gradient correction from the other channels for sharper detail and less color fringing on Bayer sensors; X-Trans sensors use the generic interpolation either way.",
+      "options": [
+        {
+          "value": "bilinear",
+          "label": "Bilinear"
+        },
+        {
+          "value": "malvar",
+          "label": "Malvar (gradient-corrected)"
+        }
+      ]
     }
   },
   "commonNames": {

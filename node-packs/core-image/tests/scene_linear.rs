@@ -431,3 +431,78 @@ fn image_to_scene_decodes_the_declared_encoding_and_round_trips() {
     assert_eq!(back.color_domain(), ColorDomain::LinearSrgb);
     assert_eq!(&back.pixels()[0][..3], &[0.25, 2.0, -0.1]);
 }
+
+#[test]
+fn crop_accepts_scenes_including_sampled_previews() {
+    let full = SceneLinearRGB::new(
+        Dimensions::new(4, 2),
+        (0..8).map(|index| [index as f32; 3]).collect(),
+        WorkingSpace::Rec2020,
+    )
+    .unwrap();
+    let parameters = |x: i64, y: i64, width: i64, height: i64| -> Parameters {
+        [("x", x), ("y", y), ("width", width), ("height", height)]
+            .into_iter()
+            .map(|(id, value)| {
+                (
+                    id.to_owned(),
+                    rawweave_node_api::ParameterValue::Float(value as f32),
+                )
+            })
+            .collect()
+    };
+    let Value::SceneLinearRGB(cropped) = evaluate(
+        "core.crop",
+        full.clone(),
+        Inputs::new(),
+        parameters(1, 0, 2, 2),
+    ) else {
+        panic!()
+    };
+    assert_eq!(cropped.dimensions(), Dimensions::new(2, 2));
+    assert_eq!(cropped.working_space(), WorkingSpace::Rec2020);
+    assert_eq!(
+        cropped
+            .pixels()
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect::<Vec<_>>(),
+        [1.0, 2.0, 5.0, 6.0]
+    );
+    // A mip-1 preview of an 8x4 frame: crop (2, 0, 4, 4) keeps the mip-1 grid.
+    let sampled = full
+        .clone()
+        .with_sampling(Some(PreviewSampling {
+            full_dimensions: Dimensions::new(8, 4),
+            mip: 1,
+        }))
+        .unwrap();
+    let Value::SceneLinearRGB(preview) =
+        evaluate("core.crop", sampled, Inputs::new(), parameters(2, 0, 4, 4))
+    else {
+        panic!()
+    };
+    assert_eq!(
+        preview.sampling(),
+        Some(PreviewSampling {
+            full_dimensions: Dimensions::new(4, 4),
+            mip: 1
+        })
+    );
+    assert_eq!(
+        preview
+            .pixels()
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect::<Vec<_>>(),
+        [1.0, 2.0, 5.0, 6.0]
+    );
+    let outside = registry().instantiate("core.crop").unwrap().evaluate(
+        &[("scene".to_owned(), Value::SceneLinearRGB(full))]
+            .into_iter()
+            .collect(),
+        &parameters(3, 0, 2, 2),
+        &EvaluationContext::default(),
+    );
+    assert!(outside.is_err());
+}

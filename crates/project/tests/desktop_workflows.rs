@@ -204,6 +204,7 @@ fn shared_desktop_workflows_preserve_ids_and_advance_revision() {
     );
     for (node, parameter, value) in [
         ("highlight-reconstruction", "method", "reconstruct"),
+        ("demosaic", "algorithm", "malvar"),
         ("display-transform", "tone", "filmic"),
     ] {
         assert_eq!(

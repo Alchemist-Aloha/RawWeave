@@ -173,7 +173,8 @@ impl EditorCore {
             ],
         )?;
         // New graphs develop from the as-shot white balance with the matching matrix,
-        // rebuild clipped channels, and roll highlights off for display.
+        // rebuild clipped channels, demosaic with gradient correction, and roll
+        // highlights off for display.
         self.set_node_parameter(
             "camera-transform",
             "white_balanced",
@@ -183,6 +184,11 @@ impl EditorCore {
             "highlight-reconstruction",
             "method",
             ParameterValue::String("reconstruct".to_owned()),
+        )?;
+        self.set_node_parameter(
+            "demosaic",
+            "algorithm",
+            ParameterValue::String("malvar".to_owned()),
         )?;
         self.set_node_parameter(
             "display-transform",

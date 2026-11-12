@@ -1754,7 +1754,7 @@ fn resize_factory() -> Box<dyn NodeInstance> {
 }
 
 fn crop_factory() -> Box<dyn NodeInstance> {
-    Box::new(Crop)
+    scene::compatible("core.crop", Box::new(Crop))
 }
 
 fn blur_factory() -> Box<dyn NodeInstance> {
@@ -1854,7 +1854,7 @@ pub fn register_nodes(registry: &mut NodeRegistry) -> Result<(), rawweave_node_a
         local_exposure_factory,
     )?;
     registry.register(scene::add_ports(resize_descriptor()), resize_factory)?;
-    registry.register(crop_descriptor(), crop_factory)?;
+    registry.register(scene::add_ports(crop_descriptor()), crop_factory)?;
     registry.register(scene::add_ports(blur_descriptor()), blur_factory)?;
     registry.register(scene::add_ports(levels_descriptor()), levels_factory)?;
     registry.register(scene::add_ports(curves_descriptor()), curves_factory)?;

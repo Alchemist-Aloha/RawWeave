@@ -3287,5 +3287,27 @@
     "なしは表示の白でシーン値をクリップします。フィルミックは中間グレーを保ち、ハイライトを滑らかに圧縮して、中間白の約10倍で白に達します。",
     "없음은 디스플레이 흰색에서 장면 값을 자릅니다. 필름 스타일은 중간 회색을 유지하고 하이라이트를 부드럽게 압축하여 중간 흰색의 약 10배에서 흰색에 도달합니다.",
     "«Нет» обрезает значения сцены на белом дисплея. «Плёночная» сохраняет средне-серый и мягко сжимает света, достигая белого примерно при десятикратном среднем белом."
+  ],
+  "Demosaic Method": [
+    "去马赛克方法",
+    "去馬賽克方法",
+    "Método de demosaico",
+    "Méthode de dématriçage",
+    "Demosaicing-Methode",
+    "Método de demosaico",
+    "デモザイク方式",
+    "디모자이크 방식",
+    "Метод демозаики"
+  ],
+  "Bilinear averages neighboring samples. Malvar adds gradient correction from the other channels for sharper detail and less color fringing on Bayer sensors; X-Trans sensors use the generic interpolation either way.": [
+    "双线性对相邻采样取平均。Malvar 利用其他通道的梯度进行校正，在拜耳传感器上细节更锐利、彩色边缘更少；X-Trans 传感器始终使用通用插值。",
+    "雙線性對相鄰取樣取平均。Malvar 利用其他通道的梯度進行校正，在拜耳感光元件上細節更銳利、彩色邊緣更少；X-Trans 感光元件一律使用通用內插。",
+    "Bilineal promedia las muestras vecinas. Malvar añade corrección de gradiente a partir de los otros canales para obtener más detalle y menos franjas de color en sensores Bayer; los sensores X-Trans usan siempre la interpolación genérica.",
+    "Bilinéaire moyenne les échantillons voisins. Malvar ajoute une correction de gradient issue des autres canaux pour plus de détail et moins de franges colorées sur les capteurs Bayer ; les capteurs X-Trans utilisent toujours l'interpolation générique.",
+    "Bilinear mittelt benachbarte Abtastwerte. Malvar ergänzt eine Gradientenkorrektur aus den anderen Kanälen für schärfere Details und weniger Farbsäume bei Bayer-Sensoren; X-Trans-Sensoren nutzen in jedem Fall die allgemeine Interpolation.",
+    "Bilinear calcula a média das amostras vizinhas. Malvar acrescenta correção de gradiente a partir dos outros canais para mais detalhe e menos franjas de cor em sensores Bayer; sensores X-Trans usam sempre a interpolação genérica.",
+    "バイリニアは隣接サンプルを平均します。Malvar は他のチャンネルの勾配で補正し、ベイヤーセンサーでより精細で色にじみの少ない結果になります。X-Trans センサーは常に汎用補間を使います。",
+    "바이리니어는 인접 샘플을 평균합니다. Malvar는 다른 채널의 기울기로 보정하여 베이어 센서에서 더 선명하고 색 번짐이 적습니다. X-Trans 센서는 항상 일반 보간을 사용합니다.",
+    "Билинейный метод усредняет соседние отсчёты. Malvar добавляет градиентную коррекцию по другим каналам для большей детализации и меньшей цветной каймы на сенсорах Байера; сенсоры X-Trans всегда используют общую интерполяцию."
   ]
 }

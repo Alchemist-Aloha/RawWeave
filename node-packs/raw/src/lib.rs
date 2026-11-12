@@ -191,6 +191,12 @@ pub fn highlight_reconstruction_descriptor() -> NodeDescriptor {
 /// Descriptor for the initial bilinear CFA demosaic.
 pub fn demosaic_descriptor() -> NodeDescriptor {
     let mut descriptor = NodeDescriptor::new(DEMOSAIC, "Demosaic");
+    // "bilinear" is the legacy default; "malvar" is gradient-corrected (Bayer only).
+    descriptor.parameters.push(ParameterDescriptor::string(
+        "algorithm",
+        "Algorithm",
+        "bilinear",
+    ));
     descriptor.inputs.push(PortDescriptor::input(
         "mosaic",
         "Mosaic",
@@ -475,10 +481,15 @@ impl NodeInstance for Demosaic {
     fn evaluate(
         &self,
         inputs: &Inputs,
-        _parameters: &Parameters,
+        parameters: &Parameters,
         context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let mosaic = mosaic_input(inputs, "mosaic")?;
+        let malvar = match string_parameter(parameters, "algorithm", "bilinear")? {
+            "bilinear" => false,
+            "malvar" => true,
+            _ => return Err(NodeError::InvalidParameter("algorithm".to_owned())),
+        };
         validate_rgb_cfa(&mosaic)?;
         let full_dimensions = mosaic.dimensions();
         let mip = if context.quality() == rawweave_rendering::PreviewQuality::Final {
@@ -507,8 +518,12 @@ impl NodeInstance for Demosaic {
             for column in 0..dimensions.width {
                 let x = column * scale;
                 let y = row * scale;
-                let pixel =
-                    bayer.and_then(|channels| bayer_demosaic_pixel(&mosaic, channels, x, y));
+                let pixel = bayer.and_then(|channels| {
+                    malvar
+                        .then(|| malvar_demosaic_pixel(&mosaic, channels, x, y))
+                        .flatten()
+                        .or_else(|| bayer_demosaic_pixel(&mosaic, channels, x, y))
+                });
                 pixels.push(match pixel {
                     Some(pixel) => pixel,
                     None => demosaic_pixel(&mosaic, x, y)?,
@@ -932,6 +947,56 @@ fn bayer_channels(mosaic: &Mosaic) -> Option<[usize; 4]> {
 
 // Interior Bayer interpolation has fixed neighbors. Keep the reference's
 // row-major summation order (including its initial +0) for bitwise equality.
+/// Malvar-He-Cutler gradient-corrected linear demosaic for one interior Bayer site.
+/// Returns `None` within two pixels of the border, where the caller uses bilinear.
+fn malvar_demosaic_pixel(
+    mosaic: &Mosaic,
+    channels: [usize; 4],
+    x: u32,
+    y: u32,
+) -> Option<[f32; 3]> {
+    let dimensions = mosaic.dimensions();
+    if x < 2 || y < 2 || x + 2 >= dimensions.width || y + 2 >= dimensions.height {
+        return None;
+    }
+    // Five 5-wide row windows centered on (x, y); bounds were checked above.
+    let width = usize::try_from(dimensions.width).ok()?;
+    let column = usize::try_from(x).ok()?;
+    let row = |dy: usize| {
+        let start = (usize::try_from(y).ok()? + dy - 2)
+            .checked_mul(width)?
+            .checked_add(column - 2)?;
+        mosaic.samples().get(start..start + 5)
+    };
+    let (top2, top1, middle, bottom1, bottom2) = (row(0)?, row(1)?, row(2)?, row(3)?, row(4)?);
+    let center = middle[2];
+    let axis1 = [top1[2], bottom1[2], middle[1], middle[3]];
+    let axis2 = [top2[2], bottom2[2], middle[0], middle[4]];
+    let diagonal = top1[1] + top1[3] + bottom1[1] + bottom1[3];
+    let phase = usize::try_from((y % 2) * 2 + x % 2).ok()?;
+    let own = channels[phase];
+    let mut pixel = [0.0; 3];
+    pixel[own] = center;
+    if own == 1 {
+        // Green site: one chroma channel is horizontal, the other vertical.
+        let horizontal =
+            (5.0 * center + 4.0 * (axis1[2] + axis1[3]) - diagonal - (axis2[2] + axis2[3])
+                + 0.5 * (axis2[0] + axis2[1]))
+                / 8.0;
+        let vertical =
+            (5.0 * center + 4.0 * (axis1[0] + axis1[1]) - diagonal - (axis2[0] + axis2[1])
+                + 0.5 * (axis2[2] + axis2[3]))
+                / 8.0;
+        pixel[channels[phase ^ 1]] = horizontal;
+        pixel[channels[phase ^ 2]] = vertical;
+    } else {
+        let ring = axis2.iter().sum::<f32>();
+        pixel[1] = (4.0 * center + 2.0 * axis1.iter().sum::<f32>() - ring) / 8.0;
+        pixel[channels[phase ^ 3]] = (6.0 * center + 2.0 * diagonal - 1.5 * ring) / 8.0;
+    }
+    Some(pixel)
+}
+
 fn bayer_demosaic_pixel(mosaic: &Mosaic, channels: [usize; 4], x: u32, y: u32) -> Option<[f32; 3]> {
     let dimensions = mosaic.dimensions();
     if x == 0
@@ -1677,6 +1742,88 @@ mod tests {
             .collect();
         assert!(
             DisplayTransform
+                .evaluate(&inputs, &parameters, &EvaluationContext::default())
+                .is_err()
+        );
+    }
+
+    fn demosaic_with(mosaic: &Mosaic, algorithm: Option<&str>, mip: u8) -> SceneLinearRGB {
+        let inputs: Inputs = [("mosaic".to_owned(), Value::Mosaic(mosaic.clone()))]
+            .into_iter()
+            .collect();
+        let parameters: Parameters = algorithm
+            .map(|name| ("algorithm".to_owned(), ParameterValue::String(name.into())))
+            .into_iter()
+            .collect();
+        let result = Demosaic
+            .evaluate(
+                &inputs,
+                &parameters,
+                &EvaluationContext::default().with_mip_level(mip),
+            )
+            .unwrap();
+        let Value::SceneLinearRGB(scene) = &result.outputs["scene"] else {
+            panic!()
+        };
+        scene.clone()
+    }
+
+    #[test]
+    fn malvar_demosaic_resolves_neutral_detail_better_than_bilinear() {
+        // A neutral (R = G = B) scene with fine diagonal detail, sampled through RGGB.
+        let (width, height) = (32_u32, 32_u32);
+        let truth = |x: u32, y: u32| 0.5 + 0.4 * ((x as f32 * 0.9).sin() * (y as f32 * 0.7).cos());
+        let mosaic = rggb(
+            width,
+            height,
+            (0..width * height)
+                .map(|index| truth(index % width, index / width))
+                .collect(),
+        );
+        let error = |scene: &SceneLinearRGB| {
+            let mut sum = 0.0_f64;
+            for y in 2..height - 2 {
+                for x in 2..width - 2 {
+                    let expected = truth(x, y);
+                    for channel in scene.pixel(x, y).unwrap() {
+                        sum += f64::from((channel - expected).powi(2));
+                    }
+                }
+            }
+            sum
+        };
+        let bilinear = demosaic_with(&mosaic, None, 0);
+        assert_eq!(demosaic_with(&mosaic, Some("bilinear"), 0), bilinear);
+        let malvar = demosaic_with(&mosaic, Some("malvar"), 0);
+        assert!(
+            error(&malvar) < error(&bilinear) * 0.5,
+            "malvar {} vs bilinear {}",
+            error(&malvar),
+            error(&bilinear)
+        );
+        // Measured sites are kept exactly, and borders fall back to bilinear.
+        assert_eq!(malvar.pixel(5, 5).unwrap()[2], mosaic.sample(5, 5).unwrap());
+        assert_eq!(malvar.pixel(0, 0), bilinear.pixel(0, 0));
+        // Preview mips sample the same full-resolution result.
+        let preview = demosaic_with(&mosaic, Some("malvar"), 1);
+        assert_eq!(preview.pixel(3, 2), malvar.pixel(6, 4));
+        // X-Trans has no Malvar kernel and keeps the generic interpolation.
+        let xtrans = DeterministicCorpus::xtrans_14_bit().mosaic().clone();
+        assert_eq!(
+            demosaic_with(&xtrans, Some("malvar"), 0),
+            demosaic_with(&xtrans, None, 0)
+        );
+        let inputs: Inputs = [("mosaic".to_owned(), Value::Mosaic(mosaic))]
+            .into_iter()
+            .collect();
+        let parameters: Parameters = [(
+            "algorithm".to_owned(),
+            ParameterValue::String("magic".into()),
+        )]
+        .into_iter()
+        .collect();
+        assert!(
+            Demosaic
                 .evaluate(&inputs, &parameters, &EvaluationContext::default())
                 .is_err()
         );
