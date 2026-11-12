@@ -240,3 +240,12 @@ balance. Measured against the embedded camera JPEGs in the licensed corpus (mean
 linear R/G, B/G): Canon CR2 1.91/0.83 versus 1.85/0.78 now, 2.87/0.46 before; Sony
 ARW 1.00/0.96 versus 1.03/0.96 now, 0.96/1.08 before. Kelvin presets and a neutral
 picker are not implemented.
+
+### Ordinary images on the scene path
+
+`core.image-to-scene` converts an ordinary image to scene-linear RGB (sRGB/P3 transfer
+decoded, linear passed through, unknown encodings refused, alpha dropped), so JPEG and
+RAW grades use the same scene-socket nodes. Default graphs are not unified: source
+attachment classifies a workflow as RAW when it contains any `raw.*` node, batch output
+selection reads Image outputs, and the conversion pair requests full-resolution input.
+A shared mixed-folder workflow needs a source-agnostic develop entry point first.

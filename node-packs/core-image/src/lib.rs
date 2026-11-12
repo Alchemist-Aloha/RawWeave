@@ -1864,6 +1864,10 @@ pub fn register_nodes(registry: &mut NodeRegistry) -> Result<(), rawweave_node_a
     )?;
     registry.register(scene::add_ports(output_descriptor()), output_factory)?;
     registry.register(scene::conversion_descriptor(), scene::conversion_factory)?;
+    registry.register(
+        scene::image_to_scene_descriptor(),
+        scene::image_to_scene_factory,
+    )?;
     imageset::register_nodes(registry)
 }
 

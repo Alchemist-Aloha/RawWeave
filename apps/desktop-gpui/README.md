@@ -94,7 +94,14 @@ Add **Scene Linear RGB to Image** (`core.scene-linear-to-image`) after Camera
 Transform/scene adjustments when entering image-only nodes. It converts known
 primaries to linear sRGB, adds alpha 1, and requests full-resolution inputs;
 it does not apply display gamma or clip highlights. Keep Display Transform last
-on the typed scene chain. See `docs/STEP_03_RAW_FOUNDATION.md` for boundaries.
+on the typed scene chain. **Image to Scene Linear RGB** (`core.image-to-scene`)
+is the reverse bridge: it decodes an ordinary image's declared encoding (sRGB and
+Display P3 transfer, linear passed through; unknown encodings are refused), drops
+alpha, and lets JPEG/PNG sources use the same scene-socket grading nodes as RAW. It
+requests full-resolution input, so scene-graded previews of ordinary images do not
+use preview mips. The ordinary default graph is unchanged (Input → Output): a
+workflow is either RAW or ordinary when a source attaches, so one workflow cannot
+yet develop a mixed RAW/JPEG folder. See `docs/STEP_03_RAW_FOUNDATION.md` for boundaries.
 
 RAW development and color processing remain in Rust nodes on CPU. This is native GPU **display**, not a GPU-resident RAW processing chain and not a restoration of the removed WebGPU demosaic experiment. Uploads are bounded to 128 MiB and 8192 pixels per axis; larger 100% previews require tiled display support.
 

@@ -49,7 +49,9 @@
         "pro.perceptual-saturation",
         "pro.gamut-compression",
         "pro.lut",
-        "pro.lut-tools"
+        "pro.lut-tools",
+        "core.image-to-scene",
+        "core.scene-linear-to-image"
       ]
     ],
     [

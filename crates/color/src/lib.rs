@@ -684,6 +684,17 @@ fn encode_display_pixels(pixels: &[[f32; 3]], workers: usize) -> Vec<[f32; 3]> {
     output
 }
 
+/// Decode one sRGB-coded value to linear light. Signed so out-of-range codes stay invertible.
+pub fn decode_srgb(value: f32) -> f32 {
+    let magnitude = value.abs();
+    let linear = if magnitude <= 0.04045 {
+        magnitude / 12.92
+    } else {
+        ((magnitude + 0.055) / 1.055).powf(2.4)
+    };
+    linear.copysign(value)
+}
+
 fn encode_srgb(value: f32) -> f32 {
     let value = value.max(0.0);
     let encoded = if value <= 0.0031308 {

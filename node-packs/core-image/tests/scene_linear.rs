@@ -368,3 +368,66 @@ fn scene_paths_reject_ambiguous_inputs_alpha_loss_nonfinite_results_and_bad_para
             .is_err()
     );
 }
+
+fn image_to_scene(domain: ColorDomain, pixels: Vec<[f32; 4]>) -> Result<SceneLinearRGB, String> {
+    use rawweave_image::{ColorMetadata, Image, PixelFormat};
+    let width = pixels.len() as u32;
+    let image = Image::from_pixels_with_color_metadata(
+        width,
+        1,
+        pixels,
+        PixelFormat::Rgba32Float,
+        ColorMetadata {
+            domain,
+            alpha_is_premultiplied: false,
+        },
+    )
+    .unwrap();
+    let inputs: Inputs = [("image".to_owned(), Value::Image(image))]
+        .into_iter()
+        .collect();
+    let result = registry()
+        .instantiate("core.image-to-scene")
+        .unwrap()
+        .evaluate(&inputs, &Parameters::new(), &EvaluationContext::default())
+        .map_err(|error| error.to_string())?;
+    match &result.outputs["scene"] {
+        Value::SceneLinearRGB(scene) => Ok(scene.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn image_to_scene_decodes_the_declared_encoding_and_round_trips() {
+    // sRGB code 0.5 is 0.21404 linear; alpha is dropped, values stay unclamped.
+    let scene = image_to_scene(
+        ColorDomain::Srgb,
+        vec![[0.5, 0.0, 1.0, 0.5], [1.2, 0.04, 0.0, 1.0]],
+    )
+    .unwrap();
+    assert_eq!(scene.working_space(), WorkingSpace::Srgb);
+    assert!((scene.pixels()[0][0] - 0.214_04).abs() < 1e-4);
+    assert_eq!(scene.pixels()[0][1], 0.0);
+    assert!((scene.pixels()[0][2] - 1.0).abs() < 1e-6);
+    assert!(
+        scene.pixels()[1][0] > 1.0,
+        "highlights above code 1.0 are kept"
+    );
+    assert!((scene.pixels()[1][1] - 0.04 / 12.92).abs() < 1e-6);
+    let linear = image_to_scene(ColorDomain::LinearSrgb, vec![[0.25, 2.0, -0.1, 1.0]]).unwrap();
+    assert_eq!(linear.pixels()[0], [0.25, 2.0, -0.1]);
+    let p3 = image_to_scene(ColorDomain::DisplayP3, vec![[0.5, 0.5, 0.5, 1.0]]).unwrap();
+    assert_eq!(p3.working_space(), WorkingSpace::DisplayP3);
+    assert!(image_to_scene(ColorDomain::Unknown, vec![[0.5; 4]]).is_err());
+    // Back through the existing conversion: linear sRGB is preserved.
+    let Value::Image(back) = evaluate(
+        "core.scene-linear-to-image",
+        linear,
+        Inputs::new(),
+        Parameters::new(),
+    ) else {
+        panic!()
+    };
+    assert_eq!(back.color_domain(), ColorDomain::LinearSrgb);
+    assert_eq!(&back.pixels()[0][..3], &[0.25, 2.0, -0.1]);
+}

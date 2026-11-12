@@ -1,6 +1,8 @@
 //! Typed scene ports for operations whose linear-light meaning is well defined.
-use rawweave_color::{MatrixWorkingSpaceTransform, SceneLinearRGB, SceneTransform, WorkingSpace};
-use rawweave_image::{ColorMetadata, Dimensions, Image, Region};
+use rawweave_color::{
+    MatrixWorkingSpaceTransform, SceneLinearRGB, SceneTransform, WorkingSpace, decode_srgb,
+};
+use rawweave_image::{ColorDomain, ColorMetadata, Dimensions, Image, Region};
 use rawweave_node_api::{
     EvaluationContext, ExecutionCapability, Inputs, NodeDescriptor, NodeError, NodeInstance,
     NodeResult, Parameters, PortDescriptor, Value,
@@ -288,4 +290,78 @@ impl NodeInstance for SceneToImage {
 
 pub(super) fn conversion_factory() -> Box<dyn NodeInstance> {
     Box::new(SceneToImage)
+}
+
+pub(super) fn image_to_scene_descriptor() -> NodeDescriptor {
+    let mut descriptor = NodeDescriptor::new("core.image-to-scene", "Image to Scene Linear RGB");
+    descriptor
+        .inputs
+        .push(PortDescriptor::input("image", "Image", "core.Image", true));
+    descriptor.outputs.push(PortDescriptor::output(
+        "scene",
+        "Scene Linear RGB",
+        "color.SceneLinearRGB",
+    ));
+    // Scene values are whole-frame and carry no origin, so request the whole image.
+    descriptor.capabilities = vec![
+        ExecutionCapability::Cpu,
+        ExecutionCapability::FullFrame,
+        ExecutionCapability::MipInvariant,
+    ];
+    descriptor
+}
+
+struct ImageToScene;
+
+impl NodeInstance for ImageToScene {
+    fn evaluate(
+        &self,
+        inputs: &Inputs,
+        _parameters: &Parameters,
+        _context: &EvaluationContext,
+    ) -> Result<NodeResult, NodeError> {
+        let image = match inputs.get("image") {
+            Some(Value::Image(image)) => image,
+            Some(_) => return Err(NodeError::InvalidParameter("image".into())),
+            None => return Err(NodeError::MissingInput("image".into())),
+        };
+        if image.pixels().len() as u64 > MAX_IMAGE_PIXELS {
+            return Err(NodeError::Message(
+                "image exceeds the node pixel budget".into(),
+            ));
+        }
+        let metadata = image.color_metadata();
+        let (decode, working_space): (fn(f32) -> f32, _) = match metadata.domain {
+            ColorDomain::LinearSrgb => (|value| value, WorkingSpace::Srgb),
+            ColorDomain::Srgb => (decode_srgb, WorkingSpace::Srgb),
+            // Display P3 shares the sRGB transfer curve.
+            ColorDomain::DisplayP3 => (decode_srgb, WorkingSpace::DisplayP3),
+            ColorDomain::Unknown => {
+                return Err(NodeError::Message(
+                    "image has an unknown color encoding; its scene values would be guessed".into(),
+                ));
+            }
+        };
+        let premultiplied = metadata.alpha_is_premultiplied;
+        // Scene values carry no alpha: color is kept (unpremultiplied) and alpha is dropped.
+        let pixels = image
+            .pixels()
+            .iter()
+            .map(|[r, g, b, a]| {
+                let scale = if premultiplied && *a > 0.0 {
+                    1.0 / a
+                } else {
+                    1.0
+                };
+                [r, g, b].map(|channel| decode(channel * scale))
+            })
+            .collect();
+        let scene =
+            SceneLinearRGB::new(image.dimensions(), pixels, working_space).map_err(color_error)?;
+        Ok(NodeResult::single("scene", Value::SceneLinearRGB(scene)))
+    }
+}
+
+pub(super) fn image_to_scene_factory() -> Box<dyn NodeInstance> {
+    Box::new(ImageToScene)
 }
