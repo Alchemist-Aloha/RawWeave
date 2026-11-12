@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use rawweave_color::{
-    DisplayTransform as DisplayTransformTrait, MatrixWorkingSpaceTransform, SceneLinearRGB,
-    SrgbDisplayTransform, WorkingSpace,
+    DisplayTransform as DisplayTransformTrait, MatrixWorkingSpaceTransform, PreviewSampling,
+    SceneLinearRGB, SrgbDisplayTransform, WorkingSpace,
 };
 use rawweave_node_api::{
     EvaluationContext, ExecutionCapability, Inputs, NodeDescriptor, NodeError, NodeInstance,
@@ -12,7 +12,7 @@ use rawweave_node_api::{
     PortDescriptor, Value,
 };
 use rawweave_raw::{
-    CfaColor, LensProfile, Mosaic, RawDecoder, RawError, RawFrame, RawloaderDecoder,
+    CfaColor, FlashRawDecoder, LensProfile, Mosaic, RawDecoder, RawError, RawFrame,
 };
 
 const DECODE: &str = "raw.decode";
@@ -26,6 +26,14 @@ const DISPLAY_TRANSFORM: &str = "raw.display-transform";
 
 fn full_frame_capabilities(descriptor: &mut NodeDescriptor) {
     descriptor.capabilities = vec![ExecutionCapability::Cpu, ExecutionCapability::FullFrame];
+    if matches!(
+        descriptor.type_id.as_str(),
+        DECODE | BLACK_LEVEL | WHITE_BALANCE | HIGHLIGHT_RECONSTRUCTION
+    ) {
+        descriptor
+            .capabilities
+            .push(ExecutionCapability::MipInvariant);
+    }
 }
 
 /// Descriptor for the RAW Decode node.
@@ -399,22 +407,47 @@ impl NodeInstance for Demosaic {
         &self,
         inputs: &Inputs,
         _parameters: &Parameters,
-        _context: &EvaluationContext,
+        context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let mosaic = mosaic_input(inputs, "mosaic")?;
         validate_rgb_cfa(&mosaic)?;
-        let dimensions = mosaic.dimensions();
+        let full_dimensions = mosaic.dimensions();
+        let mip = if context.quality() == rawweave_rendering::PreviewQuality::Final {
+            0
+        } else {
+            context.mip_level()
+        };
+        let sampling = (mip > 0).then_some(PreviewSampling {
+            full_dimensions,
+            mip,
+        });
+        let dimensions = match sampling {
+            Some(sampling) => sampling
+                .dimensions()
+                .map_err(|error| NodeError::Message(error.to_string()))?,
+            None => full_dimensions,
+        };
+        let scale = 1_u32 << mip;
         let mut pixels = Vec::with_capacity(
             dimensions
                 .pixel_count()
                 .map_err(|_| NodeError::Message("demosaic dimensions overflow".to_owned()))?,
         );
-        for y in 0..dimensions.height {
-            for x in 0..dimensions.width {
-                pixels.push(demosaic_pixel(&mosaic, x, y)?);
+        let bayer = bayer_channels(&mosaic);
+        for row in 0..dimensions.height {
+            for column in 0..dimensions.width {
+                let x = column * scale;
+                let y = row * scale;
+                let pixel =
+                    bayer.and_then(|channels| bayer_demosaic_pixel(&mosaic, channels, x, y));
+                pixels.push(match pixel {
+                    Some(pixel) => pixel,
+                    None => demosaic_pixel(&mosaic, x, y)?,
+                });
             }
         }
         let scene = SceneLinearRGB::new(dimensions, pixels, WorkingSpace::CameraNative)
+            .and_then(|scene| scene.with_sampling(sampling))
             .map_err(|error| NodeError::Message(error.to_string()))?;
         Ok(NodeResult::single("scene", Value::SceneLinearRGB(scene)))
     }
@@ -459,6 +492,7 @@ impl NodeInstance for CameraTransform {
                         .collect();
                     MatrixWorkingSpaceTransform::new(working_space)
                         .transform_xyz(scene.dimensions(), xyz_pixels)
+                        .and_then(|converted| converted.with_sampling(scene.sampling()))
                         .map_err(|error| NodeError::Message(error.to_string()))?
                 }
             }
@@ -494,11 +528,16 @@ impl NodeInstance for LensCorrection {
         let width = dimensions.width;
         let height = dimensions.height;
         let source = &scene;
+        let reference = scene
+            .sampling()
+            .map_or(dimensions, |sampling| sampling.full_dimensions);
+        let stride = scene.sampling().map_or(1, |sampling| 1_u32 << sampling.mip);
+        let scale = stride as f32;
         let pixels = (0..height)
             .flat_map(|y| {
                 (0..width).map(move |x| {
-                    let nx = normalized_coordinate(x, width);
-                    let ny = normalized_coordinate(y, height);
+                    let nx = normalized_coordinate(x * stride, reference.width);
+                    let ny = normalized_coordinate(y * stride, reference.height);
                     let radius_squared = nx * nx + ny * ny;
                     let radial = 1.0
                         + profile.radial_distortion[0] * radius_squared
@@ -511,12 +550,12 @@ impl NodeInstance for LensCorrection {
                         + 2.0 * profile.tangential_distortion[1] * nx * ny;
                     let source_x = denormalize_coordinate(
                         (nx * radial + tangential_x).clamp(-1.0, 1.0),
-                        width,
-                    );
+                        reference.width,
+                    ) / scale;
                     let source_y = denormalize_coordinate(
                         (ny * radial + tangential_y).clamp(-1.0, 1.0),
-                        height,
-                    );
+                        reference.height,
+                    ) / scale;
                     let mut pixel = bilinear_sample(source, source_x, source_y);
                     let vignette = 1.0
                         + profile.vignette[0] * radius_squared
@@ -528,6 +567,7 @@ impl NodeInstance for LensCorrection {
             })
             .collect();
         let corrected = SceneLinearRGB::new(dimensions, pixels, scene.working_space())
+            .and_then(|corrected| corrected.with_sampling(scene.sampling()))
             .map_err(|error| NodeError::Message(error.to_string()))?;
         Ok(NodeResult::single(
             "scene",
@@ -672,6 +712,57 @@ fn cfa_channel(color: CfaColor) -> Option<usize> {
         CfaColor::Blue => Some(2),
         CfaColor::Extra | CfaColor::Unknown => None,
     }
+}
+
+// Only recognize the four ordinary Bayer layouts; other CFAs retain the general search.
+fn bayer_channels(mosaic: &Mosaic) -> Option<[usize; 4]> {
+    if mosaic.cfa().width() != 2 || mosaic.cfa().height() != 2 {
+        return None;
+    }
+    let colors = mosaic.cfa().colors();
+    let channels = [
+        cfa_channel(*colors.first()?)?,
+        cfa_channel(*colors.get(1)?)?,
+        cfa_channel(*colors.get(2)?)?,
+        cfa_channel(*colors.get(3)?)?,
+    ];
+    match channels {
+        [0, 1, 1, 2] | [2, 1, 1, 0] | [1, 0, 2, 1] | [1, 2, 0, 1] => Some(channels),
+        _ => None,
+    }
+}
+
+// Interior Bayer interpolation has fixed neighbors. Keep the reference's
+// row-major summation order (including its initial +0) for bitwise equality.
+fn bayer_demosaic_pixel(mosaic: &Mosaic, channels: [usize; 4], x: u32, y: u32) -> Option<[f32; 3]> {
+    let dimensions = mosaic.dimensions();
+    if x == 0
+        || y == 0
+        || x >= dimensions.width.saturating_sub(1)
+        || y >= dimensions.height.saturating_sub(1)
+    {
+        return None;
+    }
+    let width = usize::try_from(dimensions.width).ok()?;
+    let index = usize::try_from(y)
+        .ok()?
+        .checked_mul(width)?
+        .checked_add(usize::try_from(x).ok()?)?;
+    let top = mosaic.samples().get(index - width - 1..index - width + 2)?;
+    let middle = mosaic.samples().get(index - 1..index + 2)?;
+    let bottom = mosaic.samples().get(index + width - 1..index + width + 2)?;
+    let phase = usize::try_from((y % 2) * 2 + x % 2).ok()?;
+    let own = channels[phase];
+    let mut pixel = [0.0; 3];
+    pixel[own] = middle[1];
+    if own == 1 {
+        pixel[channels[phase ^ 1]] = (0.0 + middle[0] + middle[2]) / 2.0;
+        pixel[channels[phase ^ 2]] = (0.0 + top[1] + bottom[1]) / 2.0;
+    } else {
+        pixel[1] = (0.0 + top[1] + middle[0] + middle[2] + bottom[1]) / 4.0;
+        pixel[channels[phase ^ 3]] = (0.0 + top[0] + top[2] + bottom[0] + bottom[2]) / 4.0;
+    }
+    Some(pixel)
 }
 
 /// Search each ring once for all missing channels, retaining the reference
@@ -866,9 +957,9 @@ pub fn register_nodes_with_decoder_instance<D: RawDecoder + 'static>(
     register_nodes_with_decoder(registry, Arc::new(decoder))
 }
 
-/// Register RAW nodes with the default rawloader adapter.
+/// Register RAW nodes with the default FlashRaw sensor decoder.
 pub fn register_nodes(registry: &mut NodeRegistry) -> Result<(), rawweave_node_api::RegistryError> {
-    register_nodes_with_decoder(registry, Arc::new(RawloaderDecoder::default()))
+    register_nodes_with_decoder(registry, Arc::new(FlashRawDecoder::default()))
 }
 
 /// Node pack containing the initial RAW pipeline stages.
@@ -879,7 +970,7 @@ pub struct RawNodePack {
 impl Default for RawNodePack {
     fn default() -> Self {
         Self {
-            decoder: Arc::new(RawloaderDecoder::default()),
+            decoder: Arc::new(FlashRawDecoder::default()),
         }
     }
 }
@@ -940,6 +1031,143 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bayer_fast_path_matches_reference_for_all_phases_and_borders() {
+        use rawweave_raw::CfaPattern;
+        let frame = DeterministicCorpus::bayer_12_bit();
+        for colors in [
+            vec![
+                CfaColor::Red,
+                CfaColor::Green,
+                CfaColor::Green,
+                CfaColor::Blue,
+            ],
+            vec![
+                CfaColor::Blue,
+                CfaColor::Green,
+                CfaColor::Green,
+                CfaColor::Red,
+            ],
+            vec![
+                CfaColor::Green,
+                CfaColor::Red,
+                CfaColor::Blue,
+                CfaColor::Green,
+            ],
+            vec![
+                CfaColor::Green,
+                CfaColor::Blue,
+                CfaColor::Red,
+                CfaColor::Green,
+            ],
+        ] {
+            let cfa = CfaPattern::new(2, 2, colors).unwrap();
+            for (width, height) in [(2, 2), (2, 7), (7, 2), (3, 3), (9, 8)] {
+                let mosaic = Mosaic::new(
+                    rawweave_image::Dimensions::new(width, height),
+                    (0..width * height)
+                        .map(|index| {
+                            [-0.0, -0.5, 0.75, 10_000.0, f32::MAX / 8.0][index as usize % 5]
+                        })
+                        .collect(),
+                    12,
+                    cfa.clone(),
+                    frame.mosaic().orientation(),
+                )
+                .unwrap();
+                let channels = bayer_channels(&mosaic).unwrap();
+                for y in 0..height {
+                    for x in 0..width {
+                        let fast = bayer_demosaic_pixel(&mosaic, channels, x, y);
+                        assert_eq!(
+                            fast.is_some(),
+                            x > 0 && y > 0 && x + 1 < width && y + 1 < height
+                        );
+                        if let Some(fast) = fast {
+                            assert_eq!(
+                                fast.map(f32::to_bits),
+                                demosaic_pixel(&mosaic, x, y).unwrap().map(f32::to_bits)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bayer_channels(DeterministicCorpus::xtrans_14_bit().mosaic()).is_none());
+        let unusual = Mosaic::new(
+            rawweave_image::Dimensions::new(2, 2),
+            vec![0.5; 4],
+            12,
+            CfaPattern::new(
+                2,
+                2,
+                vec![
+                    CfaColor::Red,
+                    CfaColor::Red,
+                    CfaColor::Green,
+                    CfaColor::Blue,
+                ],
+            )
+            .unwrap(),
+            frame.mosaic().orientation(),
+        )
+        .unwrap();
+        assert!(bayer_channels(&unusual).is_none());
+    }
+
+    #[test]
+    fn preview_demosaic_computes_only_requested_rgb_samples_and_final_stays_full_size() {
+        use rawweave_rendering::PreviewQuality;
+        for frame in [
+            DeterministicCorpus::bayer_12_bit(),
+            DeterministicCorpus::xtrans_14_bit(),
+        ] {
+            let inputs = [("mosaic".to_owned(), Value::Mosaic(frame.mosaic().clone()))]
+                .into_iter()
+                .collect();
+            let full = Demosaic
+                .evaluate(&inputs, &Parameters::new(), &EvaluationContext::default())
+                .unwrap();
+            let Value::SceneLinearRGB(full) = &full.outputs["scene"] else {
+                panic!()
+            };
+            for mip in [1, 2, 6] {
+                let context = EvaluationContext::default().with_mip_level(mip);
+                let reduced = Demosaic
+                    .evaluate(&inputs, &Parameters::new(), &context)
+                    .unwrap();
+                let Value::SceneLinearRGB(reduced) = &reduced.outputs["scene"] else {
+                    panic!()
+                };
+                let expected = rawweave_image::Dimensions::new(
+                    full.dimensions().width.div_ceil(1 << mip),
+                    full.dimensions().height.div_ceil(1 << mip),
+                );
+                assert_eq!(reduced.dimensions(), expected);
+                assert_eq!(reduced.pixels().len(), expected.pixel_count().unwrap());
+                for y in 0..expected.height {
+                    for x in 0..expected.width {
+                        assert_eq!(
+                            reduced.pixel(x, y).unwrap().map(f32::to_bits),
+                            full.pixel(x << mip, y << mip).unwrap().map(f32::to_bits)
+                        );
+                    }
+                }
+                let final_result = Demosaic
+                    .evaluate(
+                        &inputs,
+                        &Parameters::new(),
+                        &context.with_quality(PreviewQuality::Final),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    final_result.outputs["scene"],
+                    Value::SceneLinearRGB(full.clone())
+                );
             }
         }
     }

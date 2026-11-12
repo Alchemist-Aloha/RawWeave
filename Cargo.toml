@@ -22,15 +22,17 @@ members = [
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.99.1"
 version = "0.1.0"
 license = "MIT"
 
 [workspace.dependencies]
-serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = "1.0"
-sha2 = "0.10"
-thiserror = "2.0"
-bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
+flashraw = { version = "0.1.1", default-features = false, features = ["rayon", "simd"] }
 rawweave-core = { path = "crates/core" }
 rawweave-image = { path = "crates/image" }
 rawweave-rendering = { path = "crates/rendering" }

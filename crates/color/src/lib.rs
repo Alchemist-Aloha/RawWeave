@@ -28,6 +28,22 @@ pub enum WorkingSpace {
     Custom(String),
 }
 
+impl WorkingSpace {
+    /// Relative Y weights from the built-in working-space definition; unknown
+    /// camera/custom primaries require a supplied transform before luma analysis.
+    pub fn luminance_coefficients(&self) -> Result<[f32; 3], ColorError> {
+        if *self == Self::Srgb {
+            return Ok([0.2126, 0.7152, 0.0722]);
+        }
+        working_space_to_xyz(self)
+            .map(|matrix| matrix[1])
+            .ok_or_else(|| ColorError::UnsupportedWorkingSpace {
+                from: self.clone(),
+                to: WorkingSpace::Srgb,
+            })
+    }
+}
+
 /// Errors raised while constructing or transforming color buffers.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ColorError {
@@ -46,6 +62,9 @@ pub enum ColorError {
     /// The requested dimensions overflow the platform pixel-count type.
     #[error("color dimensions overflow")]
     DimensionsOverflow,
+    /// Reduced RGB buffers must retain a valid full-size coordinate grid.
+    #[error("invalid preview sampling geometry")]
+    InvalidPreviewSampling,
     /// A color sample must be finite.
     #[error("color sample at pixel {pixel}, channel {channel} is not finite")]
     NonFiniteSample { pixel: usize, channel: usize },
@@ -89,12 +108,51 @@ fn validate_pixels(dimensions: Dimensions, pixels: &[[f32; 3]]) -> Result<(), Co
     Ok(())
 }
 
+/// A display-preview raster sampled on the full image's origin-anchored grid.
+/// Mip zero/full-quality buffers retain their legacy wire representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PreviewSampling {
+    pub full_dimensions: Dimensions,
+    pub mip: u8,
+}
+
+impl PreviewSampling {
+    pub fn dimensions(self) -> Result<Dimensions, ColorError> {
+        if self.mip == 0
+            || self.mip > 6
+            || self.full_dimensions.width == 0
+            || self.full_dimensions.height == 0
+        {
+            return Err(ColorError::InvalidPreviewSampling);
+        }
+        let scale = 1_u32 << self.mip;
+        Ok(Dimensions::new(
+            self.full_dimensions.width.div_ceil(scale),
+            self.full_dimensions.height.div_ceil(scale),
+        ))
+    }
+}
+
+fn validate_sampling(
+    dimensions: Dimensions,
+    sampling: Option<PreviewSampling>,
+) -> Result<(), ColorError> {
+    if let Some(sampling) = sampling
+        && sampling.dimensions()? != dimensions
+    {
+        return Err(ColorError::InvalidPreviewSampling);
+    }
+    Ok(())
+}
+
 /// Scene-referred linear RGB pixels. Values are intentionally not clipped to 0..1.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SceneLinearRGB {
     dimensions: Dimensions,
     pixels: Arc<Vec<[f32; 3]>>,
     working_space: WorkingSpace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampling: Option<PreviewSampling>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +160,8 @@ struct SceneLinearRGBWire {
     dimensions: Dimensions,
     pixels: Vec<[f32; 3]>,
     working_space: WorkingSpace,
+    #[serde(default)]
+    sampling: Option<PreviewSampling>,
 }
 
 impl<'de> Deserialize<'de> for SceneLinearRGB {
@@ -111,6 +171,7 @@ impl<'de> Deserialize<'de> for SceneLinearRGB {
     {
         let wire = SceneLinearRGBWire::deserialize(deserializer)?;
         Self::new(wire.dimensions, wire.pixels, wire.working_space)
+            .and_then(|scene| scene.with_sampling(wire.sampling))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -127,7 +188,18 @@ impl SceneLinearRGB {
             dimensions,
             pixels: Arc::new(pixels),
             working_space,
+            sampling: None,
         })
+    }
+
+    pub const fn sampling(&self) -> Option<PreviewSampling> {
+        self.sampling
+    }
+
+    pub fn with_sampling(mut self, sampling: Option<PreviewSampling>) -> Result<Self, ColorError> {
+        validate_sampling(self.dimensions, sampling)?;
+        self.sampling = sampling;
+        Ok(self)
     }
 
     /// Construct an sRGB scene-linear buffer.
@@ -170,6 +242,7 @@ impl SceneLinearRGB {
             self.pixels.iter().copied().map(&mut map).collect(),
             self.working_space.clone(),
         )
+        .and_then(|scene| scene.with_sampling(self.sampling))
     }
 
     /// Share the immutable buffer in another declared working space without changing samples.
@@ -178,6 +251,7 @@ impl SceneLinearRGB {
             dimensions: self.dimensions,
             pixels: self.pixels.clone(),
             working_space,
+            sampling: self.sampling,
         }
     }
 }
@@ -188,6 +262,8 @@ pub struct DisplayRGB {
     dimensions: Dimensions,
     pixels: Arc<Vec<[f32; 3]>>,
     working_space: WorkingSpace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampling: Option<PreviewSampling>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +271,8 @@ struct DisplayRGBWire {
     dimensions: Dimensions,
     pixels: Vec<[f32; 3]>,
     working_space: WorkingSpace,
+    #[serde(default)]
+    sampling: Option<PreviewSampling>,
 }
 
 impl<'de> Deserialize<'de> for DisplayRGB {
@@ -204,6 +282,7 @@ impl<'de> Deserialize<'de> for DisplayRGB {
     {
         let wire = DisplayRGBWire::deserialize(deserializer)?;
         Self::new(wire.dimensions, wire.pixels, wire.working_space)
+            .and_then(|display| display.with_sampling(wire.sampling))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -220,12 +299,23 @@ impl DisplayRGB {
             dimensions,
             pixels: Arc::new(pixels),
             working_space,
+            sampling: None,
         })
     }
 
     /// Buffer dimensions.
     pub const fn dimensions(&self) -> Dimensions {
         self.dimensions
+    }
+
+    pub const fn sampling(&self) -> Option<PreviewSampling> {
+        self.sampling
+    }
+
+    pub fn with_sampling(mut self, sampling: Option<PreviewSampling>) -> Result<Self, ColorError> {
+        validate_sampling(self.dimensions, sampling)?;
+        self.sampling = sampling;
+        Ok(self)
     }
 
     /// Display working space.
@@ -265,12 +355,10 @@ pub struct SrgbDisplayTransform;
 impl DisplayTransform for SrgbDisplayTransform {
     fn transform(&self, scene: &SceneLinearRGB) -> Result<DisplayRGB, ColorError> {
         let srgb_scene = MatrixWorkingSpaceTransform::new(WorkingSpace::Srgb).transform(scene)?;
-        let pixels = srgb_scene
-            .pixels()
-            .iter()
-            .map(|pixel| fit_srgb_gamut(*pixel).map(encode_srgb))
-            .collect();
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let pixels = encode_display_pixels(srgb_scene.pixels(), workers);
         DisplayRGB::new(srgb_scene.dimensions(), pixels, WorkingSpace::Srgb)
+            .and_then(|display| display.with_sampling(scene.sampling()))
     }
 
     fn name(&self) -> &'static str {
@@ -479,6 +567,7 @@ impl SceneTransform for MatrixWorkingSpaceTransform {
             .map(|pixel| multiply_vector(source_to_xyz, *pixel))
             .collect();
         self.transform_xyz(scene.dimensions(), xyz_pixels)
+            .and_then(|converted| converted.with_sampling(scene.sampling()))
     }
 
     fn name(&self) -> &'static str {
@@ -561,6 +650,40 @@ fn fit_srgb_gamut(mut pixel: [f32; 3]) -> [f32; 3] {
     pixel
 }
 
+fn encode_display_pixels(pixels: &[[f32; 3]], workers: usize) -> Vec<[f32; 3]> {
+    let encode = |input: &[[f32; 3]], output: &mut [[f32; 3]]| {
+        for (pixel, encoded) in input.iter().zip(output) {
+            *encoded = fit_srgb_gamut(*pixel).map(encode_srgb);
+        }
+    };
+    // ponytail: at most eight per-call workers; use a shared pool if concurrent
+    // preview jobs make thread creation/oversubscription a measured bottleneck.
+    let workers = workers.clamp(1, 8).min((pixels.len() / 262_144).max(1));
+    let mut output = vec![[0.0; 3]; pixels.len()];
+    if workers == 1 {
+        encode(pixels, &mut output);
+        return output;
+    }
+    let chunk_size = pixels.len().div_ceil(workers);
+    let failed = std::thread::scope(|scope| {
+        let mut failed = false;
+        for (input, output) in pixels.chunks(chunk_size).zip(output.chunks_mut(chunk_size)) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || encode(input, output))
+                .is_err()
+            {
+                failed = true;
+            }
+        }
+        failed
+    });
+    // A host unable to create workers still gets a real serial result.
+    if failed {
+        encode(pixels, &mut output);
+    }
+    output
+}
+
 fn encode_srgb(value: f32) -> f32 {
     let value = value.max(0.0);
     let encoded = if value <= 0.0031308 {
@@ -574,6 +697,33 @@ fn encode_srgb(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{DisplayTransform, SceneLinearRGB, SrgbDisplayTransform};
+
+    #[test]
+    fn bounded_display_workers_match_serial_transfer_bit_for_bit() {
+        let samples = [-0.0, -0.5, 0.0031308, 0.0031309, 0.75, 1.0, 4.0, f32::MAX];
+        for count in [0, 1, 17, 524_289] {
+            let pixels: Vec<_> = (0..count)
+                .map(|index| {
+                    std::array::from_fn(|channel| samples[(index + channel) % samples.len()])
+                })
+                .collect();
+            let expected: Vec<_> = pixels
+                .iter()
+                .map(|pixel| {
+                    super::fit_srgb_gamut(*pixel)
+                        .map(super::encode_srgb)
+                        .map(f32::to_bits)
+                })
+                .collect();
+            for workers in [0, 1, 2, 8, usize::MAX] {
+                let actual: Vec<_> = super::encode_display_pixels(&pixels, workers)
+                    .into_iter()
+                    .map(|pixel| pixel.map(f32::to_bits))
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn srgb_transfer_clips_highlights_only_at_display_boundary() {

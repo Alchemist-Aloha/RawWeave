@@ -11,6 +11,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 mod imageset;
+mod rgb;
+pub use rgb::{RgbInput, scene_output_id, with_scene_ports};
 
 pub use imageset::{
     AlignmentProvenance, AlignmentState, AlignmentTransform, ImageSet, ImageSetError,
@@ -381,6 +383,10 @@ pub enum ExecutionCapability {
     TileLocal,
     RegionAware,
     FullFrame,
+    /// Output is independent of requested preview mip; reuse it across refinements.
+    MipInvariant,
+    /// A pointwise ordinary-image chain can operate on an explicitly sampled source.
+    PointwisePreview,
 }
 
 impl NodeDescriptor {
@@ -542,8 +548,10 @@ impl NodeResult {
 #[derive(Clone, Debug, Default)]
 pub struct EvaluationContext {
     pub source_image: Option<Image>,
+    /// Opt-in proxy input for a verified pointwise, whole-frame preview chain.
+    pub source_image_mip: u8,
     pub source_image_set: Option<ImageSet>,
-    pub source_bytes: Option<Vec<u8>>,
+    pub source_bytes: Option<Arc<Vec<u8>>>,
     pub source_path: Option<PathBuf>,
     pub external_inputs: BTreeMap<String, Value>,
     pub assets: BTreeMap<String, Vec<u8>>,
@@ -565,13 +573,22 @@ impl EvaluationContext {
         }
     }
 
+    pub const fn source_image_mip(&self) -> u8 {
+        self.source_image_mip
+    }
+
+    pub fn with_source_image_mip(mut self, mip: u8) -> Self {
+        self.source_image_mip = mip;
+        self
+    }
+
     pub fn with_source_image_set(mut self, source_image_set: ImageSet) -> Self {
         self.source_image_set = Some(source_image_set);
         self
     }
 
-    pub fn with_source_bytes(mut self, source_bytes: Vec<u8>) -> Self {
-        self.source_bytes = Some(source_bytes);
+    pub fn with_source_bytes(mut self, source_bytes: impl Into<Arc<Vec<u8>>>) -> Self {
+        self.source_bytes = Some(source_bytes.into());
         self
     }
 

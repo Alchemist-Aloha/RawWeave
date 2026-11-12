@@ -172,6 +172,7 @@ struct MemoKey {
     requested_region: Option<rawweave_image::Region>,
     tile: TileCoord,
     mip_level: u8,
+    source_image_mip: u8,
     quality: rawweave_rendering::PreviewQuality,
     backend: BackendIdentity,
 }
@@ -328,6 +329,34 @@ impl Graph {
 
     pub fn node(&self, id: &NodeId) -> Option<&GraphNode> {
         self.nodes.get(id)
+    }
+
+    /// Conservative opt-in: geometry, masks, collections and unknown/custom
+    /// operations must keep the full-size source and their original coordinates.
+    pub fn supports_source_mip(&self, target: &str) -> bool {
+        let mut pending = vec![NodeId::from(target)];
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id.clone()) {
+                continue;
+            }
+            let Some(node) = self.nodes.get(&id) else {
+                return false;
+            };
+            if !node
+                .descriptor
+                .supports(ExecutionCapability::PointwisePreview)
+            {
+                return false;
+            }
+            pending.extend(
+                self.edges
+                    .iter()
+                    .filter(|edge| edge.to_node == id)
+                    .map(|edge| edge.from_node.clone()),
+            );
+        }
+        true
     }
 
     pub fn edges(&self) -> &[GraphEdge] {
@@ -989,7 +1018,7 @@ impl Graph {
             .get(node_id)
             .ok_or_else(|| GraphError::MissingNode(node_id.clone()))?;
         let capability = node.descriptor.select_execution_capability(context);
-        let execution_context = match capability {
+        let mut execution_context = match capability {
             Some(ExecutionCapability::FullFrame) => EvaluationContext {
                 requested_region: None,
                 tile: TileCoord::default(),
@@ -997,6 +1026,9 @@ impl Graph {
             },
             _ => context.clone(),
         };
+        if node.descriptor.supports(ExecutionCapability::MipInvariant) {
+            execution_context.mip_level = 0;
+        }
         let memo_key = MemoKey {
             node_id: node_id.clone(),
             requested_output: (node.descriptor.evaluation_policy
@@ -1006,6 +1038,7 @@ impl Graph {
             requested_region: execution_context.requested_region(),
             tile: execution_context.tile(),
             mip_level: execution_context.mip_level(),
+            source_image_mip: execution_context.source_image_mip(),
             quality: execution_context.quality(),
             backend: backend_identity(&execution_context),
         };
@@ -1592,6 +1625,9 @@ fn hash_stable_context(context: &EvaluationContext, hasher: &mut impl Hasher) {
     context.requested_region().hash(hasher);
     context.tile().hash(hasher);
     context.mip_level().hash(hasher);
+    if context.source_image_mip() > 0 {
+        context.source_image_mip().hash(hasher);
+    }
     context.quality().hash(hasher);
     context
         .render_context()
@@ -1629,6 +1665,10 @@ fn hash_stable_value(value: &Value, hasher: &mut impl Hasher) {
 }
 
 fn hash_evaluation_context(context: &EvaluationContext, hasher: &mut impl Hasher) {
+    if context.source_image_mip() > 0 {
+        8_u8.hash(hasher);
+        context.source_image_mip().hash(hasher);
+    }
     match context.source_image.as_ref() {
         Some(source_image) => {
             0_u8.hash(hasher);
@@ -1709,7 +1749,8 @@ fn parameter_data_type(parameter_type: ParameterType) -> &'static str {
 /// Two ports may connect when their types match, when either side is the
 /// `core.Any` wildcard used by routing nodes, or for the documented safe
 /// conversions: integer/float numerics and boolean/condition predicates.
-fn types_compatible(expected: &str, actual: &str) -> bool {
+/// Connection compatibility shared by graph validation and editor discovery filters.
+pub fn types_compatible(expected: &str, actual: &str) -> bool {
     expected == actual
         || expected == ANY_TYPE
         || actual == ANY_TYPE
@@ -1789,22 +1830,24 @@ fn cached_node_result(
     cached_image: Option<RenderResult>,
     cached_mask: Option<MaskRenderResult>,
 ) -> Option<NodeResult> {
-    let output = node.descriptor.outputs.first()?;
-    if node.descriptor.outputs.len() != 1 {
+    // Raster caches are populated only for singleton results. A descriptor may
+    // additionally declare an alternative typed output (Image versus Scene RGB).
+    let (data_type, value) = if let Some(cached) = cached_image {
+        ("core.Image", Value::Image(cached.image.as_ref().clone()))
+    } else {
+        let cached = cached_mask?;
+        ("core.Mask", Value::Mask(cached.mask.as_ref().clone()))
+    };
+    let mut matching = node
+        .descriptor
+        .outputs
+        .iter()
+        .filter(|output| output.data_type == data_type);
+    let output = matching.next()?;
+    if matching.next().is_some() {
         return None;
     }
-    match output.data_type.as_str() {
-        "core.Image" => cached_image.map(|cached| {
-            NodeResult::single(
-                output.id.clone(),
-                Value::Image(cached.image.as_ref().clone()),
-            )
-        }),
-        "core.Mask" => cached_mask.map(|cached| {
-            NodeResult::single(output.id.clone(), Value::Mask(cached.mask.as_ref().clone()))
-        }),
-        _ => None,
-    }
+    Some(NodeResult::single(output.id.clone(), value))
 }
 
 fn single_image(result: &NodeResult) -> Option<&rawweave_image::Image> {
@@ -2103,9 +2146,8 @@ fn hash_mosaic(mosaic: &rawweave_raw::Mosaic, hasher: &mut impl Hasher) {
     mosaic.cfa().width().hash(hasher);
     mosaic.cfa().height().hash(hasher);
     mosaic.cfa().colors().hash(hasher);
-    for sample in mosaic.samples() {
-        sample.to_bits().hash(hasher);
-    }
+    // Runtime keys hash the same native-endian float bits in one bounded slice.
+    hasher.write(bytemuck::cast_slice(mosaic.samples()));
 }
 
 fn hash_metadata(metadata: &rawweave_node_api::Metadata, hasher: &mut impl Hasher) {
@@ -2144,20 +2186,18 @@ fn hash_optional_float(value: Option<f32>, hasher: &mut impl Hasher) {
 fn hash_scene_linear(scene: &rawweave_color::SceneLinearRGB, hasher: &mut impl Hasher) {
     scene.dimensions().hash(hasher);
     hash_working_space(&scene.working_space(), hasher);
-    for pixel in scene.pixels() {
-        for channel in pixel {
-            channel.to_bits().hash(hasher);
-        }
+    hasher.write(bytemuck::cast_slice(scene.pixels()));
+    if let Some(sampling) = scene.sampling() {
+        sampling.hash(hasher);
     }
 }
 
 fn hash_display(display: &rawweave_color::DisplayRGB, hasher: &mut impl Hasher) {
     display.dimensions().hash(hasher);
     hash_working_space(&display.working_space(), hasher);
-    for pixel in display.pixels() {
-        for channel in pixel {
-            channel.to_bits().hash(hasher);
-        }
+    hasher.write(bytemuck::cast_slice(display.pixels()));
+    if let Some(sampling) = display.sampling() {
+        sampling.hash(hasher);
     }
 }
 
@@ -2292,4 +2332,83 @@ fn has_cycle_from<'a>(
     visiting.remove(node);
     visited.insert(node);
     false
+}
+
+#[cfg(test)]
+mod hashing_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingHasher {
+        bytes: Vec<u8>,
+        largest_write: usize,
+    }
+
+    impl Hasher for RecordingHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.largest_write = self.largest_write.max(bytes.len());
+            self.bytes.extend_from_slice(bytes);
+        }
+    }
+
+    #[test]
+    fn raw_color_hashing_batches_samples_without_changing_bit_identity() {
+        let frame = rawweave_raw::DeterministicCorpus::bayer_12_bit();
+        let scene = rawweave_color::SceneLinearRGB::from_pixels(
+            2,
+            1,
+            vec![[-0.0, -0.5, 4.0], [0.0, 0.75, 2.0]],
+        )
+        .unwrap();
+        let display = rawweave_color::DisplayRGB::new(
+            scene.dimensions(),
+            scene.pixels().to_vec(),
+            scene.working_space(),
+        )
+        .unwrap();
+        for value in [
+            Value::Mosaic(frame.mosaic().clone()),
+            Value::SceneLinearRGB(scene),
+            Value::DisplayRGB(display),
+        ] {
+            let mut actual = RecordingHasher::default();
+            let mut expected = RecordingHasher::default();
+            let samples: Vec<f32> = match &value {
+                Value::Mosaic(mosaic) => {
+                    mosaic.dimensions().hash(&mut expected);
+                    mosaic.bit_depth().hash(&mut expected);
+                    mosaic.orientation().hash(&mut expected);
+                    mosaic.cfa().width().hash(&mut expected);
+                    mosaic.cfa().height().hash(&mut expected);
+                    mosaic.cfa().colors().hash(&mut expected);
+                    hash_mosaic(mosaic, &mut actual);
+                    mosaic.samples().to_vec()
+                }
+                Value::SceneLinearRGB(scene) => {
+                    scene.dimensions().hash(&mut expected);
+                    hash_working_space(&scene.working_space(), &mut expected);
+                    hash_scene_linear(scene, &mut actual);
+                    scene.pixels().iter().flatten().copied().collect()
+                }
+                Value::DisplayRGB(display) => {
+                    display.dimensions().hash(&mut expected);
+                    hash_working_space(&display.working_space(), &mut expected);
+                    hash_display(display, &mut actual);
+                    display.pixels().iter().flatten().copied().collect()
+                }
+                _ => unreachable!(),
+            };
+            for sample in &samples {
+                sample.to_bits().hash(&mut expected);
+            }
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(
+                actual.largest_write,
+                std::mem::size_of_val(samples.as_slice())
+            );
+        }
+    }
 }

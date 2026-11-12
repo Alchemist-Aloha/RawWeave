@@ -384,7 +384,7 @@ fn display_transform_is_srgb_and_clips_only_at_display_boundary() {
 }
 
 #[test]
-fn default_pack_uses_rawloader_decoder_without_needing_test_injection() {
+fn default_pack_uses_flashraw_decoder_without_needing_test_injection() {
     let pack = RawNodePack::default();
     let mut registry = NodeRegistry::default();
     pack.register(&mut registry).unwrap();

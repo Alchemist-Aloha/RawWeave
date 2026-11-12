@@ -2,11 +2,12 @@
 name = "rawweave-raw"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-exif = { package = "kamadak-exif", version = "0.6.1" }
-rawloader = "0.37.2"
+exif = { package = "kamadak-exif", version = "0.6.2" }
+flashraw.workspace = true
 rawweave-image.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -8,10 +8,56 @@ Make the application a genuine RAW processing environment while keeping RAW stag
 
 Create a decoder interface so the project is not permanently tied to one library.
 
-Initial candidates:
+### Implemented decoder
 
-- RawSpeed;
-- LibRaw.
+The default `FlashRawDecoder` uses [FlashRaw 0.1.1](https://github.com/ybouane/flashraw).
+RAW nodes and the native desktop share this sensor-only adapter. The old
+`RawlerDecoder`, `RawloaderDecoder`, `RawLoaderDecoder`, and `RawloaderAdapter`
+names remain source-compatible aliases; persisted node identifiers and frame
+schemas are unchanged. The rawler and rawloader dependencies and fallback are removed.
+
+FlashRaw returns unnormalized `RawF32` sensor samples, preserving the decoded
+sensor scale and floating-point negatives/highlights rather than quantizing float RAWs.
+DNG opcode application is disabled, and corruption handling is strict: broken
+sensor data fails instead of being silently zero-filled. Demosaic, black-level
+subtraction, white balance, and color development remain graph operations.
+The build enables parallel CPU/SIMD decoding, not FlashRaw GPU development,
+ICC processing, or preview substitution for unsupported sensor codecs.
+
+Encoded-size and existing container-header limits remain enforced. File reads
+are bounded even if the file grows after inspection. FlashRaw's metadata-only
+`frame_info` validates actual sensor dimensions/components before pixel
+decompression, including CR3 and TIFFs whose primary EXIF describes a preview.
+Decode options also receive explicit sample/dimension limits, and decoded
+buffers are validated again. The vendor parser is not a sandbox: these limits
+do not bound every metadata allocation.
+
+Unsupported non-mosaic/extra-channel sensors return typed errors. Repeating
+black levels tile over the CFA and are averaged into the existing RGB channel
+schema (including both green sites). Per-row/column black deltas are rejected
+because the current frame schema cannot represent them. Spatially varying
+correction and sensor active-area cropping are not newly implemented.
+Camera matrices use supplied D65 calibration, or a deterministically selected
+supplied illuminant; none are fabricated. Camera dimensions describe the sensor,
+not an embedded preview.
+
+Regression coverage includes synthetic integer/float DNG sensor values, strict
+truncation rejection, resource limits, CFA alignment/black-level repeats, plus
+seven licensed camera files: Nikon D70s NEF, Sony ILCE-7S ARW, legacy Fuji S5000
+RAF, X-T4 lossless X-Trans RAF, EOS Kiss F CR2, and EOS-1D X Mark III CR3 RAW/C-RAW.
+This establishes those specific fixtures, not camera-wide compatibility. Run:
+
+```sh
+python3 scripts/validate_image_dataset.py
+cargo test --locked -p rawweave-raw --all-targets
+cargo test --locked --workspace --all-targets --all-features
+cargo test --locked --manifest-path apps/desktop-gpui/Cargo.toml --workspace
+```
+
+**Licensing:** FlashRaw is dual-licensed MIT OR Apache-2.0. See its
+[license files](https://github.com/ybouane/flashraw).
+Decoder/session tests do not establish native GPU pixels, native file portals,
+image-quality equivalence, or performance improvements.
 
 The decoder should expose:
 
@@ -25,6 +71,61 @@ embedded preview
 camera matrices/profiles where available
 EXIF
 ```
+
+## Scene-linear interoperability (implemented)
+
+Exposure, Local Exposure, Blur, Resize, Color Matrix, Levels, Curves, Invert, and
+Output expose optional `scene` input/output ports of type `color.SceneLinearRGB`,
+alongside existing `image` ports. All pro-tools operations and aliases also accept
+scene RGB, including detail/optical/color/film filters and analysis. Detail
+Separation produces `base_scene` and `detail_scene`; analysis keeps its existing
+scalar/mask outputs. Luminance, Color Qualifier, Painted, Linear Gradient and
+Radial Gradient masks accept scene sources and preserve full-image mask bounds. Connect one input family, not both. Only its corresponding output
+is produced; scene samples retain their working space, finite validation, negative
+values, and highlights above 1. Existing node IDs, versions, image algorithms,
+parameter aliases, and saved image connections remain compatible.
+
+```text
+RAW Decode → Black Level → White Balance → Demosaic → Camera Transform
+→ Exposure (scene → scene) → Display Transform
+```
+
+To enter ordinary image-only nodes, use `core.scene-linear-to-image`
+(**Scene Linear RGB to Image**), connecting `scene` to its `image` output.
+It uses the existing matrix transform to linear sRGB, adds straight alpha 1,
+and declares `ColorDomain::LinearSrgb`. There is no gamma encoding or clamping.
+Camera-native/custom spaces without a known transform are rejected rather than
+mislabeled: connect Camera Transform with its supplied profile first.
+
+Scene values currently have no regional origin. Scene processing therefore retains
+the whole raster even when evaluation requests a region; the existing Image paths
+remain region-aware. Sampling metadata survives pointwise operations, Blur, and
+Output. Local Exposure samples masks in full-image coordinates on the preview grid.
+Blur radius is in raster pixels. Resize uses the existing nearest-neighbor policy
+and creates a new full-size coordinate grid, clearing prior sampling metadata.
+The conversion node requests full-frame, mip-invariant upstream evaluation and
+rejects directly supplied sampled previews so full-size geometry is not lost.
+Its full-resolution conversion can be more expensive than the typed RAW preview path.
+
+Color Matrix uses real CPU evaluation for scene RGB and rejects alpha-row edits
+because the scene type has no alpha channel. Its existing RGBA GPU path is unchanged.
+Levels and Curves extend their gamma response with signed powers and no 0–1
+clamp on scene inputs; Invert uses reference-white subtraction (`1 - RGB`).
+Their Image formulas are unchanged. Pro LUT/Film Curve extrapolate endpoint
+slopes for out-of-domain scene samples; tone mapping uses signed analytic curves
+without a hard display clamp. See `STEP_14_PRO_TOOLS.md` for exact boundaries.
+
+Crop remains image-only because scene RGB cannot preserve its global crop origin.
+ImageSet members and AI/provider/external-host payloads remain Image-typed: their
+existing storage/normalized-RGB/provider contracts are not scene-linear contracts.
+Sensor mosaics still require dedicated RAW stages. Luma-based scene operations
+use known working-space Y weights and reject camera-native/custom spaces without
+a known transform; geometry and channelwise operations need no guessed primaries.
+
+Regression coverage includes unbounded linear values, working spaces, sampling,
+full-origin masks, control errors, alpha-loss rejection, ordinary Image behavior,
+RAW scene processing/workflow round trips, full-resolution conversion under mip
+requests, and repeat cache reuse with alternative typed outputs.
 
 ## Core Data Types
 

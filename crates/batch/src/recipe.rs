@@ -149,8 +149,8 @@ fn encode_png(image: &Image, recipe: &OutputRecipe, path: &Path) -> Result<(), B
     });
     encoder.set_compression(match recipe.compression {
         Compression::Fast => png::Compression::Fast,
-        Compression::Best => png::Compression::Best,
-        Compression::Default | Compression::Lossless => png::Compression::Default,
+        Compression::Best => png::Compression::High,
+        Compression::Default | Compression::Lossless => png::Compression::Balanced,
     });
     let bytes = match recipe.bit_depth {
         BitDepth::Eight => rgba8(image),
