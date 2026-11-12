@@ -733,6 +733,34 @@
     "raw.camera-transform:white_balanced": {
       "name": "White-Balanced Input",
       "description": "Turn on when White Balance ran before demosaic, so a balanced neutral maps to white. New RAW graphs turn it on; older workflows keep it off and render unchanged."
+    },
+    "raw.highlight-reconstruction:method": {
+      "name": "Highlight Method",
+      "description": "Compress softly rolls values above the threshold. Reconstruct raises clipped channels toward their unclipped neighbors so blown highlights turn white instead of magenta.",
+      "options": [
+        {
+          "value": "compress",
+          "label": "Compress"
+        },
+        {
+          "value": "reconstruct",
+          "label": "Reconstruct"
+        }
+      ]
+    },
+    "raw.display-transform:tone": {
+      "name": "Tone Curve",
+      "description": "None clips scene values at display white. Filmic keeps mid grey and rolls highlights off smoothly, reaching white near ten times mid-white.",
+      "options": [
+        {
+          "value": "none",
+          "label": "None"
+        },
+        {
+          "value": "filmic",
+          "label": "Filmic"
+        }
+      ]
     }
   },
   "commonNames": {

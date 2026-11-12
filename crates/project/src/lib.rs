@@ -172,11 +172,22 @@ impl EditorCore {
                 ("lens-correction", "scene", "display-transform", "scene"),
             ],
         )?;
-        // New graphs develop from the as-shot white balance with the matching matrix.
+        // New graphs develop from the as-shot white balance with the matching matrix,
+        // rebuild clipped channels, and roll highlights off for display.
         self.set_node_parameter(
             "camera-transform",
             "white_balanced",
             ParameterValue::Boolean(true),
+        )?;
+        self.set_node_parameter(
+            "highlight-reconstruction",
+            "method",
+            ParameterValue::String("reconstruct".to_owned()),
+        )?;
+        self.set_node_parameter(
+            "display-transform",
+            "tone",
+            ParameterValue::String("filmic".to_owned()),
         )
     }
 

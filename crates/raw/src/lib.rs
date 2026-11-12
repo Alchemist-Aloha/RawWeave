@@ -176,6 +176,9 @@ pub struct Mosaic {
     bit_depth: u8,
     cfa: CfaPattern,
     orientation: Orientation,
+    /// Per-channel `[R, G, B]` sample value at which the sensor saturated, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clip_levels: Option<[f32; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +188,8 @@ struct MosaicDto {
     bit_depth: u8,
     cfa: CfaPattern,
     orientation: Orientation,
+    #[serde(default)]
+    clip_levels: Option<[f32; 3]>,
 }
 
 impl<'de> Deserialize<'de> for Mosaic {
@@ -200,6 +205,7 @@ impl<'de> Deserialize<'de> for Mosaic {
             dto.cfa,
             dto.orientation,
         )
+        .and_then(|mosaic| mosaic.with_clip_levels(dto.clip_levels))
         .map_err(serde::de::Error::custom)
     }
 }
@@ -238,7 +244,26 @@ impl Mosaic {
             bit_depth,
             cfa,
             orientation,
+            clip_levels: None,
         })
+    }
+
+    /// Per-channel `[R, G, B]` saturation level of the current samples, when known.
+    pub const fn clip_levels(&self) -> Option<[f32; 3]> {
+        self.clip_levels
+    }
+
+    /// Record where each channel saturates; each level must be finite and positive.
+    pub fn with_clip_levels(mut self, levels: Option<[f32; 3]>) -> Result<Self, RawError> {
+        if levels.is_some_and(|levels| {
+            levels
+                .iter()
+                .any(|level| !level.is_finite() || *level <= 0.0)
+        }) {
+            return Err(RawError::UnsupportedData("invalid clip levels".to_owned()));
+        }
+        self.clip_levels = levels;
+        Ok(self)
     }
 
     /// Sensor dimensions.
@@ -295,16 +320,11 @@ impl Mosaic {
                 )
             })
             .collect();
-        Self::new(
-            self.dimensions,
-            samples,
-            self.bit_depth,
-            self.cfa.clone(),
-            self.orientation,
-        )
+        self.with_samples(samples)
     }
 
-    /// Create a copy with a different sample buffer after validation.
+    /// Create a copy with a different sample buffer after validation. Clip levels are
+    /// kept; operations that move the saturation point update them explicitly.
     pub fn with_samples(&self, samples: Vec<f32>) -> Result<Self, RawError> {
         Self::new(
             self.dimensions,
@@ -312,7 +332,8 @@ impl Mosaic {
             self.bit_depth,
             self.cfa.clone(),
             self.orientation,
-        )
+        )?
+        .with_clip_levels(self.clip_levels)
     }
 }
 

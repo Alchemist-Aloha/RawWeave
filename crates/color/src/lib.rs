@@ -684,6 +684,21 @@ fn encode_display_pixels(pixels: &[[f32; 3]], workers: usize) -> Vec<[f32; 3]> {
     output
 }
 
+/// ACES filmic fit (Narkowicz 2015) on signed scene values: sign kept, no display clamp.
+/// f64 keeps the rational curve stable for large finite HDR inputs.
+pub fn aces_filmic(value: f32) -> f32 {
+    let x = f64::from(value).abs();
+    (f64::from(value.signum()) * ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14))) as f32
+}
+
+/// Display tone curve: the ACES fit prescaled so 18% grey maps to itself, with a
+/// smooth shoulder that reaches white near 9.7x scene value instead of clipping at 1.
+pub fn filmic_display_tone(value: f32) -> f32 {
+    // Solves aces_filmic(k * 0.18) = 0.18.
+    const MID_GREY_PRESCALE: f32 = 0.723_170_8;
+    aces_filmic(value * MID_GREY_PRESCALE)
+}
+
 /// Decode one sRGB-coded value to linear light. Signed so out-of-range codes stay invertible.
 pub fn decode_srgb(value: f32) -> f32 {
     let magnitude = value.abs();

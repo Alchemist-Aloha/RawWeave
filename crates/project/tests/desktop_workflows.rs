@@ -202,6 +202,20 @@ fn shared_desktop_workflows_preserve_ids_and_advance_revision() {
             .get("white_balanced"),
         Some(&rawweave_node_api::ParameterValue::Boolean(true))
     );
+    for (node, parameter, value) in [
+        ("highlight-reconstruction", "method", "reconstruct"),
+        ("display-transform", "tone", "filmic"),
+    ] {
+        assert_eq!(
+            restored
+                .graph()
+                .node(&NodeId::from(node))
+                .unwrap()
+                .parameters
+                .get(parameter),
+            Some(&rawweave_node_api::ParameterValue::String(value.into()))
+        );
+    }
     editor.reset_ordinary_image_graph().unwrap();
     assert_eq!(editor.graph().nodes().len(), 2);
 }

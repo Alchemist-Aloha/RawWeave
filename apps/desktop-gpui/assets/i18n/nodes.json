@@ -3243,5 +3243,49 @@
     "画像からシーンリニア RGB",
     "이미지에서 씬 선형 RGB로",
     "Изображение в сценически-линейный RGB"
+  ],
+  "Highlight Method": [
+    "高光方法",
+    "高光方法",
+    "Método de altas luces",
+    "Méthode des hautes lumières",
+    "Lichtermethode",
+    "Método de realces",
+    "ハイライト処理方法",
+    "하이라이트 방식",
+    "Метод светов"
+  ],
+  "Tone Curve": [
+    "色调曲线",
+    "色調曲線",
+    "Curva tonal",
+    "Courbe tonale",
+    "Tonkurve",
+    "Curva tonal",
+    "トーンカーブ",
+    "톤 커브",
+    "Тональная кривая"
+  ],
+  "Compress softly rolls values above the threshold. Reconstruct raises clipped channels toward their unclipped neighbors so blown highlights turn white instead of magenta.": [
+    "压缩会柔和地压低阈值以上的数值。重建会将溢出的通道提升至相邻未溢出通道的水平，使过曝高光呈白色而非品红。",
+    "壓縮會柔和地壓低閾值以上的數值。重建會將溢出的通道提升至相鄰未溢出通道的水準，使過曝高光呈白色而非洋紅。",
+    "Comprimir suaviza los valores por encima del umbral. Reconstruir eleva los canales recortados hacia sus vecinos no recortados para que las altas luces quemadas queden blancas en lugar de magenta.",
+    "Compresser adoucit les valeurs au-dessus du seuil. Reconstruire relève les canaux écrêtés vers leurs voisins non écrêtés afin que les hautes lumières brûlées deviennent blanches plutôt que magenta.",
+    "Komprimieren rollt Werte oberhalb der Schwelle weich ab. Rekonstruieren hebt abgeschnittene Kanäle auf ihre nicht abgeschnittenen Nachbarn an, sodass ausgefressene Lichter weiß statt magenta werden.",
+    "Comprimir suaviza os valores acima do limiar. Reconstruir eleva os canais cortados em direção aos vizinhos não cortados, para que os realces estourados fiquem brancos em vez de magenta.",
+    "圧縮はしきい値を超える値を滑らかに抑えます。再構築はクリップしたチャンネルを周囲のクリップしていない値まで持ち上げ、白飛びをマゼンタではなく白にします。",
+    "압축은 임계값을 넘는 값을 부드럽게 낮춥니다. 재구성은 클리핑된 채널을 주변의 클리핑되지 않은 값까지 끌어올려 날아간 하이라이트가 마젠타 대신 흰색이 되게 합니다.",
+    "Сжатие мягко ослабляет значения выше порога. Восстановление поднимает обрезанные каналы к необрезанным соседям, чтобы пересвеченные участки становились белыми, а не пурпурными."
+  ],
+  "None clips scene values at display white. Filmic keeps mid grey and rolls highlights off smoothly, reaching white near ten times mid-white.": [
+    "无：在显示白点处截断场景值。胶片：保持中灰，并平滑压缩高光，约在中白十倍处达到白色。",
+    "無：在顯示白點處截斷場景值。膠片：保持中灰，並平滑壓縮高光，約在中白十倍處達到白色。",
+    "Ninguna recorta los valores de escena en el blanco de pantalla. Fílmica mantiene el gris medio y suaviza las altas luces, alcanzando el blanco cerca de diez veces el blanco medio.",
+    "Aucune écrête les valeurs de scène au blanc de l'écran. Filmique conserve le gris moyen et adoucit les hautes lumières, atteignant le blanc vers dix fois le blanc moyen.",
+    "Keine beschneidet Szenenwerte am Display-Weiß. Filmisch erhält das Mittelgrau und rollt Lichter weich ab; Weiß wird bei etwa dem Zehnfachen des mittleren Weiß erreicht.",
+    "Nenhuma corta os valores de cena no branco do ecrã. Fílmica mantém o cinzento médio e suaviza os realces, atingindo o branco perto de dez vezes o branco médio.",
+    "なしは表示の白でシーン値をクリップします。フィルミックは中間グレーを保ち、ハイライトを滑らかに圧縮して、中間白の約10倍で白に達します。",
+    "없음은 디스플레이 흰색에서 장면 값을 자릅니다. 필름 스타일은 중간 회색을 유지하고 하이라이트를 부드럽게 압축하여 중간 흰색의 약 10배에서 흰색에 도달합니다.",
+    "«Нет» обрезает значения сцены на белом дисплея. «Плёночная» сохраняет средне-серый и мягко сжимает света, достигая белого примерно при десятикратном среднем белом."
   ]
 }

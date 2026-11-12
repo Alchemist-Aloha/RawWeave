@@ -966,11 +966,9 @@ fn signed_reinhard(value: f32) -> f32 {
     }
 }
 
-// Scene tone mapping compresses light without a hidden display clamp. f64 keeps
-// the rational curve stable for finite HDR inputs; preserve the sign of negatives.
+// Scene tone mapping compresses light without a hidden display clamp.
 fn signed_scene_filmic(value: f32) -> f32 {
-    let x = f64::from(value).abs();
-    (value.signum() as f64 * ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14))) as f32
+    rawweave_color::aces_filmic(value)
 }
 
 fn filmic_curve(value: f32) -> f32 {

@@ -249,3 +249,28 @@ RAW grades use the same scene-socket nodes. Default graphs are not unified: sour
 attachment classifies a workflow as RAW when it contains any `raw.*` node, batch output
 selection reads Image outputs, and the conversion pair requests full-resolution input.
 A shared mixed-folder workflow needs a source-agnostic develop entry point first.
+
+### Highlights and display tone
+
+Mosaics carry per-channel clip levels at runtime (not serialized into workflows):
+Black Level sets `[1, 1, 1]` after normalizing to the white level, and White Balance
+scales them by its gains. Highlight Reconstruction's `method` is `compress` (legacy soft
+knee, identity at its defaults) or `reconstruct`: a site at or above `threshold` × its
+clip level is raised toward the mean of unclipped other-channel samples in its 5×5
+neighborhood, or to the brightest neighbor when every neighbor is clipped, so fully
+blown areas become white instead of magenta. Values are never lowered or clamped.
+It does not recover hue where the other channels are clipped too (warm highlights
+with red and green both blown), and it is not an inpainting/ratio-propagation method.
+
+Display Transform's `tone` is `none` (legacy clip at display white) or `filmic`: the
+ACES fitted curve (shared with `pro.tone-map` through `rawweave_color::aces_filmic`),
+prescaled so 18% grey maps to itself; 4× scene white displays at 0.95 and white is
+reached near 9.7×. The default RAW graph uses `reconstruct` and `filmic`.
+
+Measured on the licensed corpus (release build, full resolution, same host): among
+pixels whose green channel reached its clip after demosaic, the share with a magenta
+cast (red and blue >15% above green) fell from 7% to 3% on the Canon CR2 (32.8k such
+pixels); the Nikon NEF sample (~340 pixels) did not change measurably. The other files
+in the corpus have almost no clipped sites. Reconstruction added roughly 2–25 ms to
+decode + Highlight Reconstruction (75–445 ms total). These are smoke measurements,
+not camera-wide claims.

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rawweave_color::{
     DisplayTransform as DisplayTransformTrait, MatrixWorkingSpaceTransform, PreviewSampling,
-    SceneLinearRGB, SrgbDisplayTransform, WorkingSpace,
+    SceneLinearRGB, SrgbDisplayTransform, WorkingSpace, filmic_display_tone,
 };
 use rawweave_node_api::{
     EvaluationContext, ExecutionCapability, Inputs, NodeDescriptor, NodeError, NodeInstance,
@@ -177,6 +177,10 @@ pub fn highlight_reconstruction_descriptor() -> NodeDescriptor {
         Some(0.0),
         Some(1.0),
     ));
+    // "compress" is the legacy soft knee; "reconstruct" rebuilds clipped channels.
+    descriptor
+        .parameters
+        .push(ParameterDescriptor::string("method", "Method", "compress"));
     descriptor
         .outputs
         .push(PortDescriptor::output("mosaic", "Mosaic", "raw.Mosaic"));
@@ -264,6 +268,10 @@ pub fn lens_correction_descriptor() -> NodeDescriptor {
 /// Descriptor for the display transfer stage.
 pub fn display_transform_descriptor() -> NodeDescriptor {
     let mut descriptor = NodeDescriptor::new(DISPLAY_TRANSFORM, "Display Transform");
+    // "none" clips at display white (legacy); "filmic" rolls highlights off smoothly.
+    descriptor
+        .parameters
+        .push(ParameterDescriptor::string("tone", "Tone Curve", "none"));
     descriptor.inputs.push(PortDescriptor::input(
         "scene",
         "Scene Linear RGB",
@@ -367,6 +375,7 @@ impl NodeInstance for BlackLevel {
                     0.0
                 }
             })
+            .and_then(|mosaic| mosaic.with_clip_levels(Some([1.0; 3])))
             .map_err(raw_error)?;
         Ok(NodeResult::single("mosaic", Value::Mosaic(mosaic)))
     }
@@ -411,6 +420,12 @@ impl NodeInstance for WhiteBalance {
             .map_samples(|_, sample, color| {
                 sample * gains[cfa_channel(color).expect("validated RGB CFA")]
             })
+            .and_then(|balanced| {
+                let levels = balanced
+                    .clip_levels()
+                    .map(|levels| [0, 1, 2].map(|channel| levels[channel] * gains[channel]));
+                balanced.with_clip_levels(levels)
+            })
             .map_err(raw_error)?;
         Ok(NodeResult::single("mosaic", Value::Mosaic(balanced)))
     }
@@ -432,6 +447,14 @@ impl NodeInstance for HighlightReconstruction {
             return Err(NodeError::InvalidParameter(
                 "highlight reconstruction".to_owned(),
             ));
+        }
+        match string_parameter(parameters, "method", "compress")? {
+            "compress" => {}
+            "reconstruct" => {
+                let recovered = reconstruct_highlights(&mosaic, threshold, strength)?;
+                return Ok(NodeResult::single("mosaic", Value::Mosaic(recovered)));
+            }
+            _ => return Err(NodeError::InvalidParameter("method".to_owned())),
         }
         let recovered = mosaic
             .map_samples(|_, sample, _| {
@@ -633,10 +656,24 @@ impl NodeInstance for DisplayTransform {
     fn evaluate(
         &self,
         inputs: &Inputs,
-        _parameters: &Parameters,
+        parameters: &Parameters,
         _context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let scene = scene_input(inputs, "scene")?;
+        let scene = match string_parameter(parameters, "tone", "none")? {
+            "none" => scene,
+            "filmic" => {
+                let pixels = scene
+                    .pixels()
+                    .iter()
+                    .map(|pixel| pixel.map(filmic_display_tone))
+                    .collect();
+                SceneLinearRGB::new(scene.dimensions(), pixels, scene.working_space())
+                    .and_then(|toned| toned.with_sampling(scene.sampling()))
+                    .map_err(|error| NodeError::Message(error.to_string()))?
+            }
+            _ => return Err(NodeError::InvalidParameter("tone".to_owned())),
+        };
         let display = SrgbDisplayTransform
             .transform(&scene)
             .map_err(|error| NodeError::Message(error.to_string()))?;
@@ -694,6 +731,83 @@ fn balanced_camera_to_xyz(
             row[2] * neutral[2],
         ]
     }))
+}
+
+fn string_parameter<'a>(
+    parameters: &'a Parameters,
+    id: &str,
+    default: &'a str,
+) -> Result<&'a str, NodeError> {
+    match parameters.get(id) {
+        None => Ok(default),
+        Some(ParameterValue::String(value)) => Ok(value),
+        Some(_) => Err(NodeError::InvalidParameter(id.to_owned())),
+    }
+}
+
+/// Rebuild clipped sites from unclipped neighbors of the other channels.
+///
+/// A site at or above `threshold` x its channel's clip level is raised to the mean of
+/// the unclipped other-channel samples in its 5x5 neighborhood (white-balanced data is
+/// near-neutral in highlights), or to the highest neighboring value when every
+/// neighbor is clipped, so fully clipped areas become white rather than magenta.
+/// Values are never lowered or clamped.
+fn reconstruct_highlights(
+    mosaic: &Mosaic,
+    threshold: f32,
+    strength: f32,
+) -> Result<Mosaic, NodeError> {
+    validate_rgb_cfa(mosaic)?;
+    let levels = mosaic.clip_levels().ok_or_else(|| {
+        NodeError::Message(
+            "highlight reconstruction needs clip levels: connect it after Black Level".to_owned(),
+        )
+    })?;
+    let clip = levels.map(|level| level * threshold);
+    let dimensions = mosaic.dimensions();
+    let (width, height) = (dimensions.width, dimensions.height);
+    let channel_at = |x: u32, y: u32| {
+        mosaic
+            .cfa()
+            .color_at(x, y)
+            .and_then(cfa_channel)
+            .ok_or_else(|| NodeError::Message("unsupported CFA color".to_owned()))
+    };
+    let samples = mosaic.samples();
+    let mut rebuilt = samples.to_vec();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y as usize * width as usize + x as usize;
+            let own = channel_at(x, y)?;
+            let value = samples[index];
+            if value < clip[own] {
+                continue;
+            }
+            let (mut sums, mut counts, mut brightest) = ([0.0_f32; 3], [0_u32; 3], value);
+            for ny in y.saturating_sub(2)..=(y + 2).min(height - 1) {
+                for nx in x.saturating_sub(2)..=(x + 2).min(width - 1) {
+                    let channel = channel_at(nx, ny)?;
+                    let neighbor = samples[ny as usize * width as usize + nx as usize];
+                    brightest = brightest.max(neighbor);
+                    if channel != own && neighbor < clip[channel] {
+                        sums[channel] += neighbor;
+                        counts[channel] += 1;
+                    }
+                }
+            }
+            let means = (0..3)
+                .filter(|channel| counts[*channel] > 0)
+                .map(|channel| sums[channel] / counts[channel] as f32)
+                .collect::<Vec<_>>();
+            let estimate = if means.is_empty() {
+                brightest
+            } else {
+                means.iter().sum::<f32>() / means.len() as f32
+            };
+            rebuilt[index] = value + (estimate.max(value) - value) * strength;
+        }
+    }
+    mosaic.with_samples(rebuilt).map_err(raw_error)
 }
 
 fn bool_parameter(parameters: &Parameters, id: &str, default: bool) -> Result<bool, NodeError> {
@@ -1394,6 +1508,178 @@ mod tests {
         // Without the flag a balanced neutral is double-corrected and tinted.
         let unflagged = run([camera[1]; 3], false);
         assert!((unflagged[0] - unflagged[2]).abs() > 0.05, "{unflagged:?}");
+    }
+
+    fn rggb(width: u32, height: u32, samples: Vec<f32>) -> Mosaic {
+        let cfa = rawweave_raw::CfaPattern::new(
+            2,
+            2,
+            vec![
+                CfaColor::Red,
+                CfaColor::Green,
+                CfaColor::Green,
+                CfaColor::Blue,
+            ],
+        )
+        .unwrap();
+        Mosaic::new(
+            rawweave_image::Dimensions::new(width, height),
+            samples,
+            12,
+            cfa,
+            DeterministicCorpus::bayer_12_bit().mosaic().orientation(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn black_level_and_white_balance_track_where_each_channel_clips() {
+        let frame = DeterministicCorpus::bayer_12_bit()
+            .with_as_shot_white_balance(Some([2.0, 1.0, 1.5]))
+            .unwrap();
+        let inputs: Inputs = [("frame".to_owned(), Value::RawFrame(frame.clone()))]
+            .into_iter()
+            .collect();
+        let result = BlackLevel
+            .evaluate(&inputs, &Parameters::new(), &EvaluationContext::default())
+            .unwrap();
+        let Value::Mosaic(normalized) = &result.outputs["mosaic"] else {
+            panic!()
+        };
+        assert_eq!(normalized.clip_levels(), Some([1.0; 3]));
+        let inputs: Inputs = [
+            ("mosaic".to_owned(), Value::Mosaic(normalized.clone())),
+            ("frame".to_owned(), Value::RawFrame(frame)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            balance(&inputs, &Parameters::new()).clip_levels(),
+            Some([2.0, 1.0, 1.5])
+        );
+    }
+
+    fn reconstruct(mosaic: Mosaic, parameters: &[(&str, ParameterValue)]) -> Vec<f32> {
+        let inputs: Inputs = [("mosaic".to_owned(), Value::Mosaic(mosaic))]
+            .into_iter()
+            .collect();
+        let parameters: Parameters = parameters
+            .iter()
+            .map(|(id, value)| ((*id).to_owned(), value.clone()))
+            .collect();
+        let result = HighlightReconstruction
+            .evaluate(&inputs, &parameters, &EvaluationContext::default())
+            .unwrap();
+        let Value::Mosaic(mosaic) = &result.outputs["mosaic"] else {
+            panic!()
+        };
+        mosaic.samples().to_vec()
+    }
+
+    #[test]
+    fn highlight_reconstruction_rebuilds_clipped_channels_from_unclipped_ones() {
+        // 4x4 RGGB after white balance: red clips at 2.0, green at 1.0, blue at 1.5.
+        // Green is clipped everywhere; red/blue still read a near-neutral 1.3/1.2.
+        let partly = (0..16)
+            .map(|index| match (index / 4 % 2, index % 4 % 2) {
+                (0, 0) => 1.3,
+                (1, 1) => 1.2,
+                _ => 1.0,
+            })
+            .collect::<Vec<_>>();
+        let mosaic = rggb(4, 4, partly.clone())
+            .with_clip_levels(Some([2.0, 1.0, 1.5]))
+            .unwrap();
+        let method = ("method", ParameterValue::String("reconstruct".into()));
+        let rebuilt = reconstruct(mosaic.clone(), std::slice::from_ref(&method));
+        // Green at (1,1)'s neighbor (1,0): red neighbors 1.3, blue neighbors 1.2.
+        assert!((rebuilt[1] - 1.25).abs() < 1e-5, "{rebuilt:?}");
+        assert!(rebuilt.iter().all(|value| *value >= 1.0), "never darkens");
+        assert_eq!(rebuilt[0], 1.3, "unclipped sites are untouched");
+        // Strength blends between the original and the rebuilt value.
+        let half = reconstruct(
+            mosaic.clone(),
+            &[method.clone(), ("strength", ParameterValue::Float(0.5))],
+        );
+        assert!((half[1] - 1.125).abs() < 1e-5);
+        // Everything clipped: channels rise to the highest clip level, i.e. white.
+        let full = rggb(
+            4,
+            4,
+            (0..16)
+                .map(|index| match (index / 4 % 2, index % 4 % 2) {
+                    (0, 0) => 2.0,
+                    (1, 1) => 1.5,
+                    _ => 1.0,
+                })
+                .collect(),
+        )
+        .with_clip_levels(Some([2.0, 1.0, 1.5]))
+        .unwrap();
+        assert!(
+            reconstruct(full, std::slice::from_ref(&method))
+                .iter()
+                .all(|value| *value == 2.0)
+        );
+        // The legacy default (compress, threshold 1, strength 1) is unchanged.
+        assert_eq!(reconstruct(mosaic.clone(), &[]), partly);
+        // Reconstruction needs to know where channels clip.
+        let inputs: Inputs = [("mosaic".to_owned(), Value::Mosaic(rggb(4, 4, partly)))]
+            .into_iter()
+            .collect();
+        let parameters: Parameters = [("method".to_owned(), method.1)].into_iter().collect();
+        assert!(
+            HighlightReconstruction
+                .evaluate(&inputs, &parameters, &EvaluationContext::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn display_transform_filmic_keeps_mid_grey_and_rolls_off_highlights() {
+        let scene = SceneLinearRGB::new(
+            rawweave_image::Dimensions::new(3, 1),
+            vec![[0.18; 3], [4.0; 3], [0.0; 3]],
+            WorkingSpace::Srgb,
+        )
+        .unwrap();
+        let inputs: Inputs = [("scene".to_owned(), Value::SceneLinearRGB(scene))]
+            .into_iter()
+            .collect();
+        let run = |tone: Option<&str>| {
+            let parameters: Parameters = tone
+                .map(|tone| ("tone".to_owned(), ParameterValue::String(tone.into())))
+                .into_iter()
+                .collect();
+            let result = DisplayTransform
+                .evaluate(&inputs, &parameters, &EvaluationContext::default())
+                .unwrap();
+            let Value::DisplayRGB(display) = &result.outputs["display"] else {
+                panic!()
+            };
+            display.pixels().to_vec()
+        };
+        let legacy = run(None);
+        assert_eq!(run(Some("none")), legacy);
+        assert_eq!(legacy[1][0], 1.0, "without a curve, highlights clip");
+        let filmic = run(Some("filmic"));
+        assert!(
+            (filmic[0][0] - legacy[0][0]).abs() < 0.01,
+            "mid grey kept: {filmic:?}"
+        );
+        assert!(
+            filmic[1][0] < 0.99,
+            "4x mid-white still has headroom: {filmic:?}"
+        );
+        assert_eq!(filmic[2][0], 0.0);
+        let parameters: Parameters = [("tone".to_owned(), ParameterValue::String("x".into()))]
+            .into_iter()
+            .collect();
+        assert!(
+            DisplayTransform
+                .evaluate(&inputs, &parameters, &EvaluationContext::default())
+                .is_err()
+        );
     }
 
     #[test]
