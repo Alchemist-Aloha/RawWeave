@@ -3166,5 +3166,71 @@
     "色収差補正",
     "색수차 보정",
     "Коррекция хроматической аберрации"
+  ],
+  "Temperature": [
+    "色温",
+    "色溫",
+    "Temperatura",
+    "Température",
+    "Farbtemperatur",
+    "Temperatura",
+    "色温度",
+    "색온도",
+    "Температура"
+  ],
+  "Tint": [
+    "色调",
+    "色調",
+    "Matiz",
+    "Teinte",
+    "Tönung",
+    "Matiz",
+    "色かぶり補正",
+    "색조",
+    "Оттенок"
+  ],
+  "White-Balanced Input": [
+    "已白平衡输入",
+    "已白平衡輸入",
+    "Entrada con balance de blancos",
+    "Entrée équilibrée en blanc",
+    "Weißabgeglichene Eingabe",
+    "Entrada com balanço de brancos",
+    "ホワイトバランス済み入力",
+    "화이트 밸런스 적용 입력",
+    "Вход с балансом белого"
+  ],
+  "Warms or cools the white balance in stops, relative to the camera's as-shot setting. Positive values add red and remove blue.": [
+    "以档为单位，相对于相机拍摄时的白平衡调暖或调冷。正值增加红色并减少蓝色。",
+    "以檔為單位，相對於相機拍攝時的白平衡調暖或調冷。正值增加紅色並減少藍色。",
+    "Calienta o enfría el balance de blancos en pasos, respecto al ajuste de la cámara al disparar. Los valores positivos añaden rojo y quitan azul.",
+    "Réchauffe ou refroidit la balance des blancs en IL, par rapport au réglage de prise de vue de l'appareil. Les valeurs positives ajoutent du rouge et retirent du bleu.",
+    "Macht den Weißabgleich in Blendenstufen wärmer oder kälter, relativ zur Kameraeinstellung bei der Aufnahme. Positive Werte fügen Rot hinzu und entfernen Blau.",
+    "Aquece ou esfria o balanço de brancos em pontos, em relação à definição da câmara no momento da captura. Valores positivos adicionam vermelho e removem azul.",
+    "撮影時のカメラ設定を基準に、ホワイトバランスを段単位で暖色または寒色に調整します。正の値で赤を加え、青を減らします。",
+    "촬영 시 카메라 설정을 기준으로 화이트 밸런스를 스톱 단위로 따뜻하게 또는 차갑게 조정합니다. 양수 값은 빨강을 더하고 파랑을 줄입니다.",
+    "Делает баланс белого теплее или холоднее в ступенях относительно настройки камеры при съёмке. Положительные значения добавляют красный и убирают синий."
+  ],
+  "Shifts the white balance between green and magenta in stops. Positive values add magenta; negative values add green.": [
+    "以档为单位在绿色与品红之间偏移白平衡。正值增加品红，负值增加绿色。",
+    "以檔為單位在綠色與洋紅之間偏移白平衡。正值增加洋紅，負值增加綠色。",
+    "Desplaza el balance de blancos entre verde y magenta en pasos. Los valores positivos añaden magenta; los negativos, verde.",
+    "Décale la balance des blancs entre vert et magenta en IL. Les valeurs positives ajoutent du magenta ; les négatives, du vert.",
+    "Verschiebt den Weißabgleich in Blendenstufen zwischen Grün und Magenta. Positive Werte fügen Magenta hinzu, negative Grün.",
+    "Desloca o balanço de brancos entre verde e magenta em pontos. Valores positivos adicionam magenta; negativos adicionam verde.",
+    "ホワイトバランスを段単位でグリーンとマゼンタの間で移動します。正の値でマゼンタ、負の値でグリーンを加えます。",
+    "화이트 밸런스를 스톱 단위로 초록과 마젠타 사이에서 이동합니다. 양수 값은 마젠타를, 음수 값은 초록을 더합니다.",
+    "Сдвигает баланс белого между зелёным и пурпурным в ступенях. Положительные значения добавляют пурпурный, отрицательные — зелёный."
+  ],
+  "Turn on when White Balance ran before demosaic, so a balanced neutral maps to white. New RAW graphs turn it on; older workflows keep it off and render unchanged.": [
+    "当去马赛克之前已运行白平衡时开启，使平衡后的中性色映射为白色。新的 RAW 图会开启此项；旧工作流保持关闭，渲染结果不变。",
+    "當去馬賽克之前已執行白平衡時開啟，使平衡後的中性色對應為白色。新的 RAW 圖會開啟此項；舊工作流程保持關閉，算繪結果不變。",
+    "Actívalo cuando el balance de blancos se aplicó antes del demosaico, para que un neutro equilibrado se convierta en blanco. Los nuevos grafos RAW lo activan; los flujos antiguos lo mantienen desactivado y se renderizan igual.",
+    "Activez-le lorsque la balance des blancs a été appliquée avant le dématriçage, afin qu'un neutre équilibré devienne blanc. Les nouveaux graphes RAW l'activent ; les anciens flux le laissent désactivé et restent inchangés.",
+    "Aktivieren, wenn der Weißabgleich vor dem Demosaicing lief, damit ein abgeglichenes Neutral zu Weiß wird. Neue RAW-Graphen aktivieren dies; ältere Workflows lassen es aus und rendern unverändert.",
+    "Ative quando o balanço de brancos foi aplicado antes do demosaico, para que um neutro equilibrado se torne branco. Novos grafos RAW ativam esta opção; fluxos antigos mantêm-na desativada e renderizam sem alterações.",
+    "デモザイク前にホワイトバランスを適用した場合にオンにすると、補正済みのニュートラルが白に対応します。新しい RAW グラフではオンになり、既存のワークフローはオフのまま同じ結果を保ちます。",
+    "디모자이크 전에 화이트 밸런스를 적용한 경우 켜면 보정된 중성색이 흰색에 대응합니다. 새 RAW 그래프는 이 옵션을 켜고, 기존 워크플로는 꺼진 상태로 동일하게 렌더링됩니다.",
+    "Включите, если баланс белого применён до демозаики, чтобы сбалансированный нейтральный цвет становился белым. Новые RAW-графы включают это; старые рабочие процессы оставляют выключенным и рендерятся без изменений."
   ]
 }

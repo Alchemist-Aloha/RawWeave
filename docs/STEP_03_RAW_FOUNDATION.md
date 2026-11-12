@@ -216,3 +216,27 @@ Tests:
 ## Exit Deliverable
 
 A usable but basic RAW workflow that validates the graph-first processing model on real camera data.
+
+## Current RAW development behavior
+
+Older saved workflows render unchanged. Each improvement below is opt-in through a new
+edge or a parameter whose default reproduces the earlier result; only the default RAW
+graph built by Open Image enables it.
+
+### White balance
+
+The decoder records the file's as-shot multipliers (`RawFrame::as_shot_white_balance`,
+`[R, G, B]` with G = 1). Pre-balanced samples (Nikon sNEF, Sony lossless YCbCr) record
+unit multipliers so they are not balanced twice. White Balance has an optional `frame`
+input: when connected, the as-shot multipliers are the starting point and the manual
+gains multiply them; otherwise the gains apply alone, as before. `temperature` and
+`tint` are relative shifts in stops (±2), not Kelvin: warm scales red by 2^t and blue
+by 2^−t, and positive tint scales green by 2^−tint.
+
+Camera Transform's `white_balanced` flag scales the inverse camera matrix by the
+camera's own response to D65, so a balanced neutral maps to white at unchanged
+exposure. Without it (legacy default), the plain inverse matrix acts as a fixed D65
+balance. Measured against the embedded camera JPEGs in the licensed corpus (mean
+linear R/G, B/G): Canon CR2 1.91/0.83 versus 1.85/0.78 now, 2.87/0.46 before; Sony
+ARW 1.00/0.96 versus 1.03/0.96 now, 0.96/1.08 before. Kelvin presets and a neutral
+picker are not implemented.

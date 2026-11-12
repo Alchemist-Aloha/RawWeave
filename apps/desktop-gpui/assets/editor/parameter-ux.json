@@ -713,6 +713,26 @@
       "step": 0.01,
       "precision": 0,
       "factor": 100
+    },
+    "raw.white-balance:temperature": {
+      "name": "Temperature",
+      "description": "Warms or cools the white balance in stops, relative to the camera's as-shot setting. Positive values add red and remove blue.",
+      "min": -2,
+      "max": 2,
+      "step": 0.01,
+      "precision": 2
+    },
+    "raw.white-balance:tint": {
+      "name": "Tint",
+      "description": "Shifts the white balance between green and magenta in stops. Positive values add magenta; negative values add green.",
+      "min": -2,
+      "max": 2,
+      "step": 0.01,
+      "precision": 2
+    },
+    "raw.camera-transform:white_balanced": {
+      "name": "White-Balanced Input",
+      "description": "Turn on when White Balance ran before demosaic, so a balanced neutral maps to white. New RAW graphs turn it on; older workflows keep it off and render unchanged."
     }
   },
   "commonNames": {

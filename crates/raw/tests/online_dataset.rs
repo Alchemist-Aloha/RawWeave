@@ -70,3 +70,22 @@ fn downloaded_cc0_raw_dataset_decodes_with_the_production_adapter() {
         );
     }
 }
+
+#[test]
+fn decoded_frames_carry_the_cameras_as_shot_white_balance() {
+    for filename in [
+        "canon-eos-kiss-f.cr2",
+        "nikon-d70s-12bit-lossy.nef",
+        "sony-ilce-7s-14bit-compressed.arw",
+    ] {
+        let frame = RawloaderDecoder::default()
+            .decode_file(dataset_root().join(filename))
+            .unwrap_or_else(|error| panic!("{filename}: {error}"));
+        let [red, green, blue] = frame
+            .as_shot_white_balance()
+            .unwrap_or_else(|| panic!("{filename} records an as-shot white balance"));
+        assert_eq!(green, 1.0, "{filename}");
+        // Daylight-ish captures need red and blue gain on every Bayer sensor here.
+        assert!(red > 1.0 && blue > 1.0, "{filename}: {red} {blue}");
+    }
+}

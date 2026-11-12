@@ -147,6 +147,7 @@ impl EditorCore {
             &[
                 ("raw-decode", "frame", "black-level", "frame"),
                 ("black-level", "mosaic", "white-balance", "mosaic"),
+                ("raw-decode", "frame", "white-balance", "frame"),
                 (
                     "white-balance",
                     "mosaic",
@@ -170,6 +171,12 @@ impl EditorCore {
                 ),
                 ("lens-correction", "scene", "display-transform", "scene"),
             ],
+        )?;
+        // New graphs develop from the as-shot white balance with the matching matrix.
+        self.set_node_parameter(
+            "camera-transform",
+            "white_balanced",
+            ParameterValue::Boolean(true),
         )
     }
 

@@ -788,6 +788,9 @@ pub struct RawFrame {
     lens_profile: Option<LensProfile>,
     embedded_preview: EmbeddedPreview,
     exif: ExifMetadata,
+    /// As-shot white-balance multipliers `[R, G, B]`, normalised so G = 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    as_shot_white_balance: Option<[f32; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -810,6 +813,8 @@ struct RawFrameDto {
     embedded_preview: Option<EmbeddedPreviewPayload>,
     #[serde(default)]
     exif: ExifMetadata,
+    #[serde(default)]
+    as_shot_white_balance: Option<[f32; 3]>,
 }
 
 impl<'de> Deserialize<'de> for RawFrame {
@@ -833,6 +838,7 @@ impl<'de> Deserialize<'de> for RawFrame {
             embedded_preview,
             dto.exif,
         )
+        .and_then(|frame| frame.with_as_shot_white_balance(dto.as_shot_white_balance))
         .map_err(serde::de::Error::custom)
     }
 }
@@ -876,7 +882,30 @@ impl RawFrame {
             lens_profile,
             embedded_preview: embedded_preview.into(),
             exif,
+            as_shot_white_balance: None,
         })
+    }
+
+    /// As-shot white-balance multipliers `[R, G, B]` (G = 1), when the file records them.
+    /// Unit multipliers mean the camera already balanced the samples.
+    pub fn as_shot_white_balance(&self) -> Option<[f32; 3]> {
+        self.as_shot_white_balance
+    }
+
+    /// Attach validated as-shot multipliers; each must be finite and positive.
+    pub fn with_as_shot_white_balance(
+        mut self,
+        multipliers: Option<[f32; 3]>,
+    ) -> Result<Self, RawError> {
+        if multipliers
+            .is_some_and(|gains| gains.iter().any(|gain| !gain.is_finite() || *gain <= 0.0))
+        {
+            return Err(RawError::UnsupportedData(
+                "invalid as-shot white balance".to_owned(),
+            ));
+        }
+        self.as_shot_white_balance = multipliers;
+        Ok(self)
     }
 
     /// Sensor dimensions.
@@ -940,7 +969,8 @@ impl RawFrame {
             self.lens_profile.clone(),
             self.embedded_preview.clone(),
             self.exif.clone(),
-        )
+        )?
+        .with_as_shot_white_balance(self.as_shot_white_balance)
     }
 
     /// Replace black and white levels while retaining the decoded pixels.
@@ -958,7 +988,8 @@ impl RawFrame {
             self.lens_profile.clone(),
             self.embedded_preview.clone(),
             self.exif.clone(),
-        )
+        )?
+        .with_as_shot_white_balance(self.as_shot_white_balance)
     }
 }
 
@@ -1767,6 +1798,15 @@ fn adapt_flashraw_image(
         camera.model.clone(),
         xyz_to_camera,
     )?;
+    // Pre-balanced samples (sNEF, Sony YCbCr) develop with unit multipliers.
+    let as_shot = if image.white_balance_applied {
+        Some([1.0; 3])
+    } else {
+        image
+            .white_balance
+            .map(|balance| [balance.coeffs[0], balance.coeffs[1], balance.coeffs[2]])
+            .filter(|gains| gains.iter().all(|gain| gain.is_finite() && *gain > 0.0))
+    };
     RawFrame::new(
         mosaic,
         black_levels,
@@ -1776,7 +1816,8 @@ fn adapt_flashraw_image(
         lens_profile,
         embedded_preview,
         ExifMetadata { tags },
-    )
+    )?
+    .with_as_shot_white_balance(as_shot)
 }
 
 // shortcut: average same-color sites; extend the frame schema before per-site black correction.

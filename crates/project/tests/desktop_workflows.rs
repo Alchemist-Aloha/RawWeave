@@ -179,7 +179,8 @@ fn shared_desktop_workflows_preserve_ids_and_advance_revision() {
     editor.reset_raw_image_graph().unwrap();
     assert!(editor.graph().revision() > revision);
     assert_eq!(editor.graph().nodes().len(), 8);
-    assert_eq!(editor.graph().edges().len(), 9);
+    // The frame also feeds White Balance so new graphs start from as-shot gains.
+    assert_eq!(editor.graph().edges().len(), 10);
     assert_eq!(
         editor
             .graph()
@@ -192,6 +193,15 @@ fn shared_desktop_workflows_preserve_ids_and_advance_revision() {
     let mut restored = EditorCore::new();
     restored.load_workflow(&workflow).unwrap();
     assert_eq!(restored.graph().edges(), editor.graph().edges());
+    assert_eq!(
+        restored
+            .graph()
+            .node(&NodeId::from("camera-transform"))
+            .unwrap()
+            .parameters
+            .get("white_balanced"),
+        Some(&rawweave_node_api::ParameterValue::Boolean(true))
+    );
     editor.reset_ordinary_image_graph().unwrap();
     assert_eq!(editor.graph().nodes().len(), 2);
 }

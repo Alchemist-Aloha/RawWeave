@@ -105,6 +105,13 @@ pub fn white_balance_descriptor() -> NodeDescriptor {
         "raw.Mosaic",
         true,
     ));
+    // Optional: when connected, the camera's as-shot multipliers are the starting point.
+    descriptor.inputs.push(PortDescriptor::input(
+        "frame",
+        "RAW Frame",
+        "raw.Frame",
+        false,
+    ));
     descriptor.parameters.push(ParameterDescriptor::float(
         "red_gain",
         "Red Gain",
@@ -125,6 +132,20 @@ pub fn white_balance_descriptor() -> NodeDescriptor {
         1.0,
         Some(0.0),
         None,
+    ));
+    descriptor.parameters.push(ParameterDescriptor::float(
+        "temperature",
+        "Temperature",
+        0.0,
+        Some(-2.0),
+        Some(2.0),
+    ));
+    descriptor.parameters.push(ParameterDescriptor::float(
+        "tint",
+        "Tint",
+        0.0,
+        Some(-2.0),
+        Some(2.0),
     ));
     descriptor
         .outputs
@@ -200,6 +221,12 @@ pub fn camera_transform_descriptor() -> NodeDescriptor {
         "working_space",
         "Working Space",
         "sRGB",
+    ));
+    // Off for legacy graphs: their input is not white-balanced against the matrix.
+    descriptor.parameters.push(ParameterDescriptor::boolean(
+        "white_balanced",
+        "White-Balanced Input",
+        false,
     ));
     descriptor.outputs.push(PortDescriptor::output(
         "scene",
@@ -356,10 +383,29 @@ impl NodeInstance for WhiteBalance {
     ) -> Result<NodeResult, NodeError> {
         let mosaic = mosaic_input(inputs, "mosaic")?;
         validate_rgb_cfa(&mosaic)?;
+        let as_shot = match inputs.get("frame") {
+            None => [1.0; 3],
+            Some(Value::RawFrame(frame)) => frame.as_shot_white_balance().unwrap_or([1.0; 3]),
+            Some(_) => return Err(NodeError::InvalidParameter("frame".to_owned())),
+        };
+        // Relative shifts in stops, not Kelvin: warm raises red/lowers blue, +tint is magenta.
+        let temperature = float_parameter(parameters, "temperature", 0.0)?;
+        let tint = float_parameter(parameters, "tint", 0.0)?;
+        if !(-2.0..=2.0).contains(&temperature) || !(-2.0..=2.0).contains(&tint) {
+            return Err(NodeError::InvalidParameter(
+                "white balance shift".to_owned(),
+            ));
+        }
         let gains = [
-            parameter_alias(parameters, "red_gain", &["red"], 1.0)?,
-            parameter_alias(parameters, "green_gain", &["green"], 1.0)?,
-            parameter_alias(parameters, "blue_gain", &["blue"], 1.0)?,
+            as_shot[0]
+                * parameter_alias(parameters, "red_gain", &["red"], 1.0)?
+                * temperature.exp2(),
+            as_shot[1]
+                * parameter_alias(parameters, "green_gain", &["green"], 1.0)?
+                * (-tint).exp2(),
+            as_shot[2]
+                * parameter_alias(parameters, "blue_gain", &["blue"], 1.0)?
+                * (-temperature).exp2(),
         ];
         let balanced = mosaic
             .map_samples(|_, sample, color| {
@@ -479,14 +525,19 @@ impl NodeInstance for CameraTransform {
                 if profile.is_identity() {
                     scene.with_working_space(working_space)
                 } else {
+                    let matrix = if bool_parameter(parameters, "white_balanced", false)? {
+                        balanced_camera_to_xyz(profile)?
+                    } else {
+                        profile.camera_to_xyz
+                    };
                     let xyz_pixels = scene
                         .pixels()
                         .iter()
                         .map(|pixel| {
                             [
-                                dot(profile.camera_to_xyz[0], *pixel),
-                                dot(profile.camera_to_xyz[1], *pixel),
-                                dot(profile.camera_to_xyz[2], *pixel),
+                                dot(matrix[0], *pixel),
+                                dot(matrix[1], *pixel),
+                                dot(matrix[2], *pixel),
                             ]
                         })
                         .collect();
@@ -617,6 +668,39 @@ fn scene_input(inputs: &Inputs, port: &str) -> Result<SceneLinearRGB, NodeError>
     match required_input(inputs, port)? {
         Value::SceneLinearRGB(scene) => Ok(scene.clone()),
         _ => Err(NodeError::InvalidParameter(port.to_owned())),
+    }
+}
+
+/// Camera-to-XYZ for white-balanced samples: a balanced neutral `(1, 1, 1)` maps to
+/// D65 white, so the matrix is scaled by the camera's own response to D65.
+fn balanced_camera_to_xyz(
+    profile: &rawweave_raw::CameraProfile,
+) -> Result<[[f32; 3]; 3], NodeError> {
+    const D65: [f32; 3] = [0.950_47, 1.0, 1.088_83];
+    let response = [0, 1, 2].map(|row| dot(profile.xyz_to_camera[row], D65));
+    if response
+        .iter()
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
+        return Err(NodeError::Message(
+            "camera profile has no positive D65 response to balance against".to_owned(),
+        ));
+    }
+    let neutral = response.map(|value| value / response[1]);
+    Ok(profile.camera_to_xyz.map(|row| {
+        [
+            row[0] * neutral[0],
+            row[1] * neutral[1],
+            row[2] * neutral[2],
+        ]
+    }))
+}
+
+fn bool_parameter(parameters: &Parameters, id: &str, default: bool) -> Result<bool, NodeError> {
+    match parameters.get(id) {
+        None => Ok(default),
+        Some(ParameterValue::Boolean(value)) => Ok(*value),
+        Some(_) => Err(NodeError::InvalidParameter(id.to_owned())),
     }
 }
 
@@ -1170,6 +1254,146 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn balance(inputs: &Inputs, parameters: &Parameters) -> Mosaic {
+        let result = WhiteBalance
+            .evaluate(inputs, parameters, &EvaluationContext::default())
+            .unwrap();
+        let Value::Mosaic(mosaic) = &result.outputs["mosaic"] else {
+            panic!()
+        };
+        mosaic.clone()
+    }
+
+    fn gains_of(source: &Mosaic, balanced: &Mosaic) -> [f32; 3] {
+        let mut gains = [f32::NAN; 3];
+        let width = source.dimensions().width;
+        for (index, (before, after)) in source.samples().iter().zip(balanced.samples()).enumerate()
+        {
+            let color = source
+                .cfa()
+                .color_at(index as u32 % width, index as u32 / width)
+                .unwrap();
+            if *before > 0.0 {
+                gains[cfa_channel(color).unwrap()] = after / before;
+            }
+        }
+        gains
+    }
+
+    fn assert_gains(actual: [f32; 3], expected: [f32; 3]) {
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn white_balance_uses_as_shot_multipliers_only_when_the_frame_is_connected() {
+        let frame = DeterministicCorpus::bayer_12_bit()
+            .with_as_shot_white_balance(Some([2.0, 1.0, 1.5]))
+            .unwrap();
+        let mosaic = frame.mosaic().clone();
+        let legacy: Inputs = [("mosaic".to_owned(), Value::Mosaic(mosaic.clone()))]
+            .into_iter()
+            .collect();
+        // Workflows saved before the frame input existed keep unit gains.
+        assert_gains(
+            gains_of(&mosaic, &balance(&legacy, &Parameters::new())),
+            [1.0; 3],
+        );
+        let mut connected = legacy.clone();
+        connected.insert("frame".to_owned(), Value::RawFrame(frame));
+        assert_gains(
+            gains_of(&mosaic, &balance(&connected, &Parameters::new())),
+            [2.0, 1.0, 1.5],
+        );
+        // Manual gains and the relative temperature/tint sit on top of as-shot.
+        let parameters: Parameters = [
+            ("red_gain".to_owned(), ParameterValue::Float(1.5)),
+            ("temperature".to_owned(), ParameterValue::Float(1.0)),
+            ("tint".to_owned(), ParameterValue::Float(1.0)),
+        ]
+        .into_iter()
+        .collect();
+        assert_gains(
+            gains_of(&mosaic, &balance(&connected, &parameters)),
+            [2.0 * 1.5 * 2.0, 0.5, 1.5 / 2.0],
+        );
+        let invalid: Parameters = [("temperature".to_owned(), ParameterValue::Float(3.0))]
+            .into_iter()
+            .collect();
+        assert!(
+            WhiteBalance
+                .evaluate(&connected, &invalid, &EvaluationContext::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn camera_transform_maps_a_balanced_neutral_to_working_space_white() {
+        use rawweave_raw::CameraProfile;
+        // A plausible non-identity camera matrix (rows: camera R, G, B from XYZ).
+        let xyz_to_camera = [
+            [0.71, -0.13, -0.08],
+            [-0.42, 1.18, 0.27],
+            [-0.06, 0.18, 0.62],
+            [0.0; 3],
+        ];
+        let profile = CameraProfile::from_xyz_to_camera("Test", "Camera", xyz_to_camera).unwrap();
+        let run = |pixel: [f32; 3], balanced: bool| {
+            let scene = SceneLinearRGB::new(
+                rawweave_image::Dimensions::new(1, 1),
+                vec![pixel],
+                WorkingSpace::CameraNative,
+            )
+            .unwrap();
+            let inputs: Inputs = [
+                ("scene".to_owned(), Value::SceneLinearRGB(scene)),
+                (
+                    "camera_profile".to_owned(),
+                    Value::CameraProfile(profile.clone()),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let parameters: Parameters = [(
+                "white_balanced".to_owned(),
+                ParameterValue::Boolean(balanced),
+            )]
+            .into_iter()
+            .collect();
+            let result = CameraTransform
+                .evaluate(&inputs, &parameters, &EvaluationContext::default())
+                .unwrap();
+            let Value::SceneLinearRGB(scene) = &result.outputs["scene"] else {
+                panic!()
+            };
+            scene.pixels()[0]
+        };
+        // A D65 neutral as the sensor records it, and the same neutral after
+        // daylight white balance (green kept, red/blue scaled to match green).
+        let d65 = [0.950_47, 1.0, 1.088_83];
+        let camera = [0, 1, 2].map(|row| dot(xyz_to_camera[row], d65) * 0.4);
+        let balanced = run([camera[1]; 3], true);
+        let legacy = run(camera, false);
+        for channel in 0..3 {
+            assert!(
+                (balanced[channel] - balanced[1]).abs() < 1e-4,
+                "{balanced:?}"
+            );
+            assert!(
+                (balanced[channel] - legacy[channel]).abs() < 1e-4,
+                "{balanced:?} {legacy:?}"
+            );
+        }
+        assert!(
+            (balanced[1] - 0.4).abs() < 1e-3,
+            "white stays at its exposure: {balanced:?}"
+        );
+        // Without the flag a balanced neutral is double-corrected and tinted.
+        let unflagged = run([camera[1]; 3], false);
+        assert!((unflagged[0] - unflagged[2]).abs() > 0.05, "{unflagged:?}");
     }
 
     #[test]
