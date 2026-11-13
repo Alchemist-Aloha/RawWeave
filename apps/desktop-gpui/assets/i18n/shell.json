@@ -1418,16 +1418,16 @@
     "입력",
     "Вход"
   ],
-  " · Drag points; release to apply": [
-    " · 拖动控制点；松开以应用",
-    " · 拖曳控制點；放開以套用",
-    " · Arrastra los puntos; suelta para aplicar",
-    " · Faites glisser les points ; relâchez pour appliquer",
-    " · Punkte ziehen; zum Anwenden loslassen",
-    " · Arraste os pontos; solte para aplicar",
-    " · 点をドラッグし、離して適用",
-    " · 점을 드래그하고 놓으면 적용됩니다",
-    " · Перетащите точки; отпустите для применения"
+  " · Click to add, drag to move, double-click or right-click to delete": [
+    " · 单击添加，拖动移动，双击或右键删除",
+    " · 按一下新增，拖曳移動，按兩下或按右鍵刪除",
+    " · Haz clic para añadir, arrastra para mover, doble clic o clic derecho para eliminar",
+    " · Cliquez pour ajouter, faites glisser pour déplacer, double-cliquez ou clic droit pour supprimer",
+    " · Klicken zum Hinzufügen, ziehen zum Verschieben, Doppel- oder Rechtsklick zum Löschen",
+    " · Clique para adicionar, arraste para mover, duplo clique ou clique direito para eliminar",
+    " · クリックで追加、ドラッグで移動、ダブルクリックまたは右クリックで削除",
+    " · 클릭하여 추가, 드래그하여 이동, 더블 클릭 또는 오른쪽 클릭으로 삭제",
+    " · Щелчок — добавить, перетаскивание — переместить, двойной или правый щелчок — удалить"
   ],
   "{count} matching nodes": [
     "{count} 个匹配节点",

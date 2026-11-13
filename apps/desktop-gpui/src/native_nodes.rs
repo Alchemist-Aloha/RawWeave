@@ -704,8 +704,12 @@ impl Editor {
                 }
                 if editable {
                     for (i, &p) in points.iter().enumerate() {
+                        let radius = if i == chosen { 5.0 } else { 4.0 };
                         window.paint_quad(fill(
-                            Bounds::new(map(p) - point(px(3.0), px(3.0)), size(px(6.0), px(6.0))),
+                            Bounds::new(
+                                map(p) - point(px(radius), px(radius)),
+                                size(px(radius * 2.0), px(radius * 2.0)),
+                            ),
                             rgb(if i == chosen { 0xe8a33d } else { 0xf2efe6 }),
                         ));
                     }
@@ -738,37 +742,39 @@ impl Editor {
                                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
                                     window.focus(&this.focus, cx);
-                                    let Some(field) = this.fields.get_mut(index) else {
-                                        return;
-                                    };
-                                    let Some(bounds) = field.curve_bounds else {
-                                        return;
-                                    };
-                                    let Ok(points) = curve_points(
-                                        field.draft.text(),
-                                        field.draft.ux.scalar_curve,
-                                    ) else {
-                                        return;
-                                    };
-                                    let nearest =
-                                        points.iter().enumerate().min_by(|(_, a), (_, b)| {
-                                            let distance = |(x, y): (f32, f32)| {
-                                                let x = bounds.left().as_f32()
-                                                    + curve_fraction(x, domain[0], domain[1])
-                                                        * bounds.size.width.as_f32();
-                                                let y = bounds.bottom().as_f32()
-                                                    - curve_fraction(y, domain[2], domain[3])
-                                                        * bounds.size.height.as_f32();
-                                                (x - event.position.x.as_f32())
-                                                    .hypot(y - event.position.y.as_f32())
-                                            };
-                                            distance(**a).total_cmp(&distance(**b))
-                                        });
-                                    if let Some((selected, _)) = nearest {
-                                        field.curve_index = selected;
-                                        this.curve_gesture = Some((index, domain));
+                                    match this.curve_point_at(index, domain, event.position) {
+                                        // Double-click a point to delete it.
+                                        Some(hit) if event.click_count >= 2 => {
+                                            this.fields[index].curve_index = hit;
+                                            this.edit_curve_points(index, true, window, cx);
+                                        }
+                                        // Press on a point to drag it.
+                                        Some(hit) => {
+                                            this.fields[index].curve_index = hit;
+                                            this.curve_gesture = Some((index, domain));
+                                        }
+                                        // Press on empty space to add a point there and keep dragging it.
+                                        None => this.insert_curve_point(
+                                            index,
+                                            domain,
+                                            event.position,
+                                            window,
+                                            cx,
+                                        ),
                                     }
                                     cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(hit) =
+                                        this.curve_point_at(index, domain, event.position)
+                                    {
+                                        this.fields[index].curve_index = hit;
+                                        this.edit_curve_points(index, true, window, cx);
+                                    }
                                 }),
                             )
                             .on_mouse_move(cx.listener(
@@ -798,12 +804,82 @@ impl Editor {
                 domain[0],
                 domain[1],
                 if editable {
-                    tr(locale, " · Drag points; release to apply")
+                    tr(
+                        locale,
+                        " · Click to add, drag to move, double-click or right-click to delete",
+                    )
                 } else {
                     ""
                 }
             ))
             .into_any_element()
+    }
+    /// Index of the curve point drawn under `pointer`, if any.
+    fn curve_point_at(
+        &self,
+        index: usize,
+        domain: [f32; 4],
+        pointer: Point<Pixels>,
+    ) -> Option<usize> {
+        let field = self.fields.get(index)?;
+        let bounds = field.curve_bounds?;
+        let points = curve_points(field.draft.text(), field.draft.ux.scalar_curve).ok()?;
+        let screen = points.into_iter().map(|(x, y)| {
+            (
+                bounds.left().as_f32()
+                    + curve_fraction(x, domain[0], domain[1]) * bounds.size.width.as_f32(),
+                bounds.bottom().as_f32()
+                    - curve_fraction(y, domain[2], domain[3]) * bounds.size.height.as_f32(),
+            )
+        });
+        hit_curve_point(
+            screen,
+            (pointer.x.as_f32(), pointer.y.as_f32()),
+            CURVE_HIT_RADIUS,
+        )
+    }
+    /// The curve input/output under `pointer`, clamped to the plotted domain.
+    fn curve_value_at(
+        bounds: Bounds<Pixels>,
+        domain: [f32; 4],
+        pointer: Point<Pixels>,
+    ) -> (f32, f32) {
+        let x = (f64::from(domain[0])
+            + f64::from(
+                ((pointer.x - bounds.left()).as_f32() / bounds.size.width.as_f32()).clamp(0.0, 1.0),
+            ) * (f64::from(domain[1]) - f64::from(domain[0]))) as f32;
+        let y = (f64::from(domain[2])
+            + f64::from(
+                ((bounds.bottom() - pointer.y).as_f32() / bounds.size.height.as_f32())
+                    .clamp(0.0, 1.0),
+            ) * (f64::from(domain[3]) - f64::from(domain[2]))) as f32;
+        (x, y)
+    }
+    fn insert_curve_point(
+        &mut self,
+        index: usize,
+        domain: [f32; 4],
+        pointer: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.fields.get_mut(index) else {
+            return;
+        };
+        let Some(bounds) = field.curve_bounds else {
+            return;
+        };
+        let (x, y) = Self::curve_value_at(bounds, domain, pointer);
+        match insert_curve_point(field.draft.text(), field.draft.ux.scalar_curve, x, y) {
+            Ok((text, selected)) => {
+                field.curve_index = selected;
+                field.draft.set_text(text.clone());
+                field.set_widget_value(text, window, cx);
+                // Committed on release, so add + drag is one undo step.
+                self.curve_gesture = Some((index, domain));
+            }
+            Err(error) => field.error = Some(error),
+        }
     }
     fn drag_curve_point(
         &mut self,
@@ -824,15 +900,7 @@ impl Editor {
         let Some(bounds) = field.curve_bounds else {
             return;
         };
-        let x = (f64::from(domain[0])
-            + f64::from(
-                ((pointer.x - bounds.left()).as_f32() / bounds.size.width.as_f32()).clamp(0.0, 1.0),
-            ) * (f64::from(domain[1]) - f64::from(domain[0]))) as f32;
-        let y = (f64::from(domain[2])
-            + f64::from(
-                ((bounds.bottom() - pointer.y).as_f32() / bounds.size.height.as_f32())
-                    .clamp(0.0, 1.0),
-            ) * (f64::from(domain[3]) - f64::from(domain[2]))) as f32;
+        let (x, y) = Self::curve_value_at(bounds, domain, pointer);
         if let Ok(text) = rawweave_gpui::parameters::move_curve_point(
             field.draft.text(),
             field.draft.ux.scalar_curve,
@@ -970,6 +1038,9 @@ impl Editor {
         .into_any_element()
     }
 }
+/// Pointer distance (px) within which a press grabs an existing curve point.
+const CURVE_HIT_RADIUS: f32 = 8.0;
+
 fn curve_fraction(value: f32, low: f32, high: f32) -> f32 {
     ((f64::from(value) - f64::from(low)) / (f64::from(high) - f64::from(low))) as f32
 }
