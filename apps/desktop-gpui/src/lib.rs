@@ -9,7 +9,7 @@ pub mod parameters;
 pub mod spatial;
 pub mod viewer;
 pub mod workspace;
-use rawweave_color::{DisplayTransform, SrgbDisplayTransform};
+use rawweave_color::SrgbDisplayTransform;
 use rawweave_image::{ColorDomain, Dimensions, Image, PixelFormat};
 use rawweave_node_api::{EvaluationContext, Value};
 use rawweave_project::EditorCore;
@@ -20,46 +20,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-
-/// Capture one document before a pointer gesture, not one entry per movement.
-#[derive(Default)]
-pub struct MoveHistory {
-    before: Option<String>,
-}
-impl MoveHistory {
-    pub fn observe(&mut self, dragging: bool, before: String, after: &str) -> Option<String> {
-        if dragging {
-            self.before.get_or_insert(before);
-            None
-        } else {
-            self.before.take().filter(|value| value != after)
-        }
-    }
-    pub fn reset(&mut self) {
-        self.before = None;
-    }
-}
-
-#[cfg(test)]
-mod move_history_tests {
-    #[test]
-    fn moves_group_until_release_and_ignore_selection_or_return_to_origin() {
-        let mut history = super::MoveHistory::default();
-        assert_eq!(history.observe(false, "initial".into(), "initial"), None);
-        assert_eq!(history.observe(true, "initial".into(), "midway"), None);
-        assert_eq!(history.observe(true, "midway".into(), "final"), None);
-        assert_eq!(
-            history.observe(false, "final".into(), "final"),
-            Some("initial".into())
-        );
-        assert_eq!(history.observe(false, "final".into(), "final"), None);
-        history.observe(true, "initial".into(), "midway");
-        assert_eq!(history.observe(false, "midway".into(), "initial"), None);
-        history.observe(true, "initial".into(), "midway");
-        history.reset();
-        assert_eq!(history.observe(false, "loaded".into(), "loaded"), None);
-    }
-}
 
 #[derive(Clone)]
 pub enum Source {
@@ -77,6 +37,25 @@ impl Source {
             Self::Raw { dimensions, .. } => *dimensions,
         }
     }
+    /// A cloned snapshot shares the same immutable pixel/byte backing.
+    pub fn same_pixels(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ordinary(a), Self::Ordinary(b)) => {
+                a.backing_ptr() == b.backing_ptr()
+                    && a.dimensions() == b.dimensions()
+                    && a.origin() == b.origin()
+                    && a.color_metadata() == b.color_metadata()
+                    && a.pixel_format() == b.pixel_format()
+                    && a.revision() == b.revision()
+            }
+            (
+                Self::Raw { bytes: a, path: ap, dimensions: ad },
+                Self::Raw { bytes: b, path: bp, dimensions: bd },
+            ) => Arc::ptr_eq(a, b) && ap == bp && ad == bd,
+            _ => false,
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let raw = path
             .extension()
@@ -185,7 +164,7 @@ impl Session {
     ) -> Result<(), String> {
         use rawweave_batch::BatchItem;
         let mut recipe = settings.recipe(path)?;
-        let image = match self.evaluate(0)? {
+        let image = match self.evaluate_target(&self.target, 0, 0, None)? {
             Value::Image(image) => image,
             Value::SceneLinearRGB(scene) => {
                 rgb_image(scene.dimensions(), scene.pixels(), ColorDomain::LinearSrgb)?
@@ -221,20 +200,26 @@ impl Session {
         output.persist(path).map_err(|e| e.to_string())?;
         Ok(())
     }
-    fn evaluate(&self, mip: u8) -> Result<Value, String> {
+    fn evaluate_target(
+        &self,
+        target: &(String, String),
+        mip: u8,
+        source_mip: u8,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Value, String> {
         let source = self.source.as_ref().ok_or("Select a source image")?;
-        let context = match source {
-            Source::Ordinary(image) if self.editor.graph().supports_source_mip(&self.target.0) => {
-                EvaluationContext::with_source_image(image.clone()).with_source_image_mip(mip)
-            }
-            Source::Ordinary(image) => EvaluationContext::with_source_image(image.clone()),
+        let mut context = match source {
+            Source::Ordinary(image) => EvaluationContext::with_source_image(image.clone())
+                .with_source_image_mip(source_mip),
             Source::Raw { bytes, path, .. } => EvaluationContext::default()
                 .with_source_bytes(Arc::clone(bytes))
                 .with_source_path(path),
         }
         .with_mip_level(mip);
-        self.editor
-            .evaluate(&self.target.0, &self.target.1, context)
+        if let Some(cancellation) = cancellation {
+            context = context.with_cancellation(cancellation.clone());
+        }
+        self.editor.evaluate(&target.0, &target.1, context)
             .map_err(|e| e.to_string())
     }
     pub fn attach(&mut self, source: Source) -> Result<(), String> {
@@ -349,7 +334,7 @@ impl Session {
         let source = self.source.as_ref().ok_or("select a source image")?;
         let proxy = matches!(source, Source::Ordinary(_))
             && self.editor.graph().supports_source_mip(&self.target.0);
-        let value = self.evaluate(mip)?;
+        let value = self.evaluate_target(&self.target, mip, if proxy { mip } else { 0 }, Some(cancellation))?;
         if cancellation.is_cancelled() {
             return Err("preview cancelled".into());
         }
@@ -363,40 +348,52 @@ impl Session {
                 let selected = if proxy {
                     image
                 } else {
-                    image.sample_mip(mip).map_err(|e| e.to_string())?
+                    image
+                        .sample_mip_with_cancellation(mip, || cancellation.is_cancelled())
+                        .map_err(|e| e.to_string())?
                 };
-                image_display_frame(&selected, full)
+                image_display_frame_with_cancellation(&selected, full, Some(cancellation))
             }
-            Value::SceneLinearRGB(scene) => {
-                let display = SrgbDisplayTransform
-                    .transform(&scene)
-                    .map_err(|e| e.to_string())?;
-                display_frame(display, mip)
-            }
-            Value::DisplayRGB(display) => display_frame(display, mip),
-            value => spatial::spatial_frame(&value, mip, self.mask_display),
+            Value::SceneLinearRGB(scene) => scene_display_frame(scene, mip, cancellation),
+            Value::DisplayRGB(display) => display_frame(display, mip, cancellation),
+            value => spatial::spatial_frame_with_cancellation(&value, mip, self.mask_display, Some(cancellation)),
         }
     }
 }
 /// The bounded BGRA display raster for an ordinary or linear-sRGB image.
 pub fn image_display_frame(image: &Image, full: Dimensions) -> Result<PreviewFrame, String> {
+    image_display_frame_with_cancellation(image, full, None)
+}
+
+fn image_display_frame_with_cancellation(
+    image: &Image,
+    full: Dimensions,
+    cancellation: Option<&CancellationToken>,
+) -> Result<PreviewFrame, String> {
     if image.color_metadata().domain != ColorDomain::LinearSrgb {
-        return PreviewFrame::from_pixels(image.dimensions(), full, image.pixels().iter().copied());
+        return PreviewFrame::from_pixels_with_cancellation(
+            image.dimensions(),
+            full,
+            image.pixels().iter().copied(),
+            cancellation,
+        );
     }
+    let mut rgb = Vec::with_capacity(image.pixels().len());
+    for chunk in image.pixels().chunks(4096) {
+        check_preview_cancelled(cancellation)?;
+        rgb.extend(chunk.iter().map(|[r, g, b, _]| [*r, *g, *b]));
+    }
+    check_preview_cancelled(cancellation)?;
     let scene = rawweave_color::SceneLinearRGB::new(
         image.dimensions(),
-        image
-            .pixels()
-            .iter()
-            .map(|[r, g, b, _]| [*r, *g, *b])
-            .collect(),
+        rgb,
         rawweave_color::WorkingSpace::Srgb,
     )
     .map_err(|error| error.to_string())?;
     let display = SrgbDisplayTransform
-        .transform(&scene)
+        .transform_with_cancellation(&scene, || cancellation.is_some_and(CancellationToken::is_cancelled))
         .map_err(|error| error.to_string())?;
-    PreviewFrame::from_pixels(
+    PreviewFrame::from_pixels_with_cancellation(
         image.dimensions(),
         full,
         display
@@ -404,6 +401,7 @@ pub fn image_display_frame(image: &Image, full: Dimensions) -> Result<PreviewFra
             .iter()
             .zip(image.pixels())
             .map(|([r, g, b], source)| [*r, *g, *b, source[3]]),
+        cancellation,
     )
 }
 
@@ -490,6 +488,16 @@ impl PreviewFrame {
         full_dimensions: Dimensions,
         pixels: impl Iterator<Item = [f32; 4]>,
     ) -> Result<Self, String> {
+        Self::from_pixels_with_cancellation(dimensions, full_dimensions, pixels, None)
+    }
+
+    fn from_pixels_with_cancellation(
+        dimensions: Dimensions,
+        full_dimensions: Dimensions,
+        pixels: impl Iterator<Item = [f32; 4]>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, String> {
+        check_preview_cancelled(cancellation)?;
         if dimensions.width == 0
             || dimensions.height == 0
             || dimensions.width > 8192
@@ -503,12 +511,16 @@ impl PreviewFrame {
             .filter(|n| *n <= 128 * 1024 * 1024)
             .ok_or("preview exceeds upload budget")?;
         let mut bgra = Vec::with_capacity(capacity);
-        for [r, g, b, a] in pixels {
+        for (index, [r, g, b, a]) in pixels.enumerate() {
+            if index % 4096 == 0 {
+                check_preview_cancelled(cancellation)?;
+            }
             if ![r, g, b, a].into_iter().all(f32::is_finite) {
                 return Err("nonfinite display pixel".into());
             }
             bgra.extend([b, g, r, a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
         }
+        check_preview_cancelled(cancellation)?;
         if bgra.len() != capacity {
             return Err("invalid preview pixel count".into());
         }
@@ -519,31 +531,120 @@ impl PreviewFrame {
         })
     }
 }
-fn display_frame(display: rawweave_color::DisplayRGB, mip: u8) -> Result<PreviewFrame, String> {
+fn check_preview_cancelled(cancellation: Option<&CancellationToken>) -> Result<(), String> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err("preview cancelled".into());
+    }
+    Ok(())
+}
+
+fn scene_display_frame(
+    scene: rawweave_color::SceneLinearRGB,
+    mip: u8,
+    cancellation: &CancellationToken,
+) -> Result<PreviewFrame, String> {
+    check_preview_cancelled(Some(cancellation))?;
+    let scene = if mip > 0 && scene.sampling().is_none() {
+        // Display conversion is pointwise; convert only pixels the thumbnail uses.
+        let full_dimensions = scene.dimensions();
+        let sampling = rawweave_color::PreviewSampling { full_dimensions, mip };
+        let dimensions = sampling.dimensions().map_err(|e| e.to_string())?;
+        let stride = 1_u32 << mip;
+        let mut pixels = Vec::with_capacity(dimensions.pixel_count().map_err(|e| e.to_string())?);
+        for y in 0..dimensions.height {
+            check_preview_cancelled(Some(cancellation))?;
+            for x in 0..dimensions.width {
+                pixels.push(scene.pixel(x * stride, y * stride).ok_or("scene pixel outside buffer")?);
+            }
+        }
+        rawweave_color::SceneLinearRGB::new(dimensions, pixels, scene.working_space())
+            .and_then(|scene| scene.with_sampling(Some(sampling)))
+            .map_err(|e| e.to_string())?
+    } else {
+        scene
+    };
+    let display = SrgbDisplayTransform
+        .transform_with_cancellation(&scene, || cancellation.is_cancelled())
+        .map_err(|e| e.to_string())?;
+    display_frame(display, mip, cancellation)
+}
+
+fn display_frame(
+    display: rawweave_color::DisplayRGB,
+    mip: u8,
+    cancellation: &CancellationToken,
+) -> Result<PreviewFrame, String> {
     let physical = display.dimensions();
     let full = display.sampling().map_or(physical, |s| s.full_dimensions);
-    let scale = if display.sampling().is_some() {
-        1
-    } else {
-        1_u32 << mip
-    };
-    let dimensions = Dimensions::new(
-        physical.width.div_ceil(scale),
-        physical.height.div_ceil(scale),
-    );
-    let mut pixels = Vec::with_capacity(dimensions.pixel_count().map_err(|e| e.to_string())?);
-    for y in (0..physical.height).step_by(usize::try_from(scale).map_err(|e| e.to_string())?) {
-        for x in (0..physical.width).step_by(usize::try_from(scale).map_err(|e| e.to_string())?) {
-            let [r, g, b] = display.pixel(x, y).ok_or("display pixel outside buffer")?;
-            pixels.push([r, g, b, 1.0]);
-        }
-    }
-    PreviewFrame::from_pixels(dimensions, full, pixels.into_iter())
+    let scale = if display.sampling().is_some() { 1 } else { 1_u32 << mip };
+    let dimensions = Dimensions::new(physical.width.div_ceil(scale), physical.height.div_ceil(scale));
+    let pixels = (0..dimensions.height).flat_map(|y| {
+        let display = &display;
+        (0..dimensions.width).map(move |x| {
+            let [r, g, b] = display.pixels()[(y * scale) as usize * physical.width as usize + (x * scale) as usize];
+            [r, g, b, 1.0]
+        })
+    });
+    PreviewFrame::from_pixels_with_cancellation(dimensions, full, pixels, Some(cancellation))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_dependency_identity_checks_forks_loads_and_effective_wired_parameters() {
+        use rawweave_node_api::ParameterValue;
+
+        let mut original = Session::default();
+        original.attach(Source::Ordinary(Image::new(4, 2).unwrap())).unwrap();
+        original.editor.add_node("crop", "core.crop").unwrap();
+        original.editor.add_node("width", "core.constant-float").unwrap();
+        original.editor.connect("input", "image", "crop", "image").unwrap();
+        original.editor.expose_parameter("crop", "width").unwrap();
+        original.editor.connect("width", "value", "crop", "width").unwrap();
+        let key = |session: &Session, node, port| {
+            session.editor.graph().output_dependency_identity(node, port).unwrap()
+        };
+        let crop = key(&original, "crop", "image");
+        let input = key(&original, "input", "image");
+        let document = original.editor.save_workflow().unwrap();
+        let mut fallback = original.clone();
+        fallback.editor.set_node_parameter("crop", "width", ParameterValue::Float(2.0)).unwrap();
+        let mut driver = original.clone();
+        driver.editor.set_node_parameter("width", "value", ParameterValue::Float(2.0)).unwrap();
+        assert_eq!(fallback.editor.graph().revision(), driver.editor.graph().revision());
+        assert!(crop == key(&fallback, "crop", "image"));
+        assert!(crop != key(&driver, "crop", "image"));
+        assert!(input == key(&driver, "input", "image"));
+        driver.editor.load_workflow(&document).unwrap();
+        assert!(crop == key(&driver, "crop", "image"));
+    }
+
+    #[test]
+    fn native_preview_token_reaches_active_node_work() {
+        struct CancelOnDecode {
+            token: CancellationToken,
+            frame: rawweave_raw::RawFrame,
+        }
+        impl rawweave_raw::RawDecoder for CancelOnDecode {
+            fn decode(&self, _: &[u8]) -> Result<rawweave_raw::RawFrame, rawweave_raw::RawError> {
+                self.token.cancel();
+                Ok(self.frame.clone())
+            }
+        }
+        let token = CancellationToken::new();
+        let frame = rawweave_raw::DeterministicCorpus::bayer_12_bit();
+        let dimensions = frame.sensor_dimensions();
+        let mut session = Session {
+            editor: EditorCore::new_with_raw_decoder(CancelOnDecode { token: token.clone(), frame }),
+            ..Default::default()
+        };
+        session.attach(Source::Raw { bytes: Arc::new(vec![0]), path: "fake.nef".into(), dimensions }).unwrap();
+        let error = session.preview(1, &token).err().unwrap();
+        assert!(token.is_cancelled());
+        assert!(error.contains("'raw-decode'") && error.contains("evaluation cancelled"), "{error}");
+    }
     #[test]
     fn explicit_preview_targets_validate_without_mutating_on_failure() {
         let mut session = Session::default();

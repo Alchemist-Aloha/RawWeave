@@ -471,7 +471,7 @@ impl NodeInstance for ImageInput {
             .as_ref()
             .ok_or(NodeError::MissingSourceImage)?;
         let image = source
-            .sample_mip(context.source_image_mip())
+            .sample_mip_with_cancellation(context.source_image_mip(), || context.is_cancelled())
             .map_err(|error| NodeError::Message(error.to_string()))?;
         Ok(NodeResult::single("image", Value::Image(image)))
     }
@@ -586,14 +586,14 @@ impl NodeInstance for LinearGradient {
         let dx = end_x - start_x;
         let dy = end_y - start_y;
         let length_squared = dx * dx + dy * dy;
-        let values = region_values(region, |x, y| {
+        let values = region_values(region, context, |x, y| {
             if length_squared == 0.0 {
                 1.0
             } else {
                 (((x as f32 - start_x) * dx + (y as f32 - start_y) * dy) / length_squared)
                     .clamp(0.0, 1.0)
             }
-        });
+        })?;
         Ok(NodeResult::single(
             "mask",
             Value::Mask(mask_from_region(region, values)?),
@@ -619,14 +619,14 @@ impl NodeInstance for RadialGradient {
         if radius < 0.0 || inner_radius < 0.0 || inner_radius > radius {
             return Err(NodeError::InvalidParameter("radius".to_owned()));
         }
-        let values = region_values(region, |x, y| {
+        let values = region_values(region, context, |x, y| {
             let distance = ((x as f32 - center_x).powi(2) + (y as f32 - center_y).powi(2)).sqrt();
             if radius == inner_radius {
                 if distance <= radius { 1.0 } else { 0.0 }
             } else {
                 ((radius - distance) / (radius - inner_radius)).clamp(0.0, 1.0)
             }
-        });
+        })?;
         Ok(NodeResult::single(
             "mask",
             Value::Mask(mask_from_region(region, values)?),
@@ -646,14 +646,14 @@ impl NodeInstance for LuminanceMask {
         let image = RgbInput::from_inputs(inputs)?;
         let weights = image.luminance_coefficients()?;
         let region = raster_mask_region(image, context)?;
-        let values = region_values(region, |x, y| {
+        let values = region_values(region, context, |x, y| {
             image
                 .pixel_full(x, y)
                 .map(|[red, green, blue, _]| {
                     (weights[0] * red + weights[1] * green + weights[2] * blue).clamp(0.0, 1.0)
                 })
                 .unwrap_or(0.0)
-        });
+        })?;
         Ok(NodeResult::single(
             "mask",
             Value::Mask(mask_from_region(region, values)?),
@@ -678,7 +678,7 @@ impl NodeInstance for ColorQualifier {
         if tolerance < 0.0 || softness < 0.0 {
             return Err(NodeError::InvalidParameter("tolerance".to_owned()));
         }
-        let values = region_values(region, |x, y| {
+        let values = region_values(region, context, |x, y| {
             let Some([red, green, blue, _]) = image.pixel_full(x, y) else {
                 return 0.0;
             };
@@ -691,7 +691,7 @@ impl NodeInstance for ColorQualifier {
             } else {
                 ((tolerance + softness - distance) / softness).clamp(0.0, 1.0)
             }
-        });
+        })?;
         Ok(NodeResult::single(
             "mask",
             Value::Mask(mask_from_region(region, values)?),
@@ -725,9 +725,9 @@ impl NodeInstance for SelectLabel {
             Some(_) => return Err(NodeError::InvalidParameter("label".to_owned())),
         };
         let region = requested_region(label_map.global_region(), context);
-        let values = region_values(region, |x, y| {
+        let values = region_values(region, context, |x, y| {
             (label_map.pixel_global(x, y) == Some(label_id)) as u8 as f32
-        });
+        })?;
         Ok(NodeResult::single(
             "mask",
             Value::Mask(mask_from_region(region, values)?),
@@ -870,6 +870,7 @@ impl NodeInstance for LocalExposure {
         let region = requested_region(image.global_region(), context);
         let mut pixels = Vec::with_capacity(pixel_capacity(region));
         for y in 0..region.height {
+            context.check_cancelled()?;
             for x in 0..region.width {
                 let global_x = region.x + x;
                 let global_y = region.y + y;
@@ -926,6 +927,7 @@ impl NodeInstance for Resize {
         let region = requested_region(Region::new(0, 0, target.width, target.height), context);
         let mut pixels = Vec::with_capacity(pixel_capacity(region));
         for y in 0..region.height {
+            context.check_cancelled()?;
             for x in 0..region.width {
                 let output_x = region.x + x;
                 let output_y = region.y + y;
@@ -973,6 +975,7 @@ impl NodeInstance for Crop {
         let output_region = requested_region(crop_region, context);
         let mut pixels = Vec::with_capacity(pixel_capacity(output_region));
         for output_y in 0..output_region.height {
+            context.check_cancelled()?;
             for output_x in 0..output_region.width {
                 let source_x = output_region.x + output_x;
                 let source_y = output_region.y + output_y;
@@ -1005,8 +1008,11 @@ impl NodeInstance for Blur {
         let region = requested_region(image.global_region(), context);
         let mut pixels = Vec::with_capacity(pixel_capacity(region));
         for y in 0..region.height {
-            for x in 0..region.width {
-                pixels.push(blur_pixel(&image, region.x + x, region.y + y, radius));
+            for start in (0..region.width).step_by(64) {
+                context.check_cancelled()?;
+                for x in start..start.saturating_add(64).min(region.width) {
+                    pixels.push(blur_pixel(&image, region.x + x, region.y + y, radius));
+                }
             }
         }
         Ok(NodeResult::single(
@@ -1157,14 +1163,21 @@ fn spatial_bounds(
     Ok(Region::new(origin_x, origin_y, width, height))
 }
 
-fn region_values(region: Region, mut value_at: impl FnMut(u32, u32) -> f32) -> Vec<f32> {
+fn region_values(
+    region: Region,
+    context: &EvaluationContext,
+    mut value_at: impl FnMut(u32, u32) -> f32,
+) -> Result<Vec<f32>, NodeError> {
     let mut values = Vec::with_capacity(pixel_capacity(region));
     for y in 0..region.height {
-        for x in 0..region.width {
-            values.push(value_at(region.x + x, region.y + y));
+        for start in (0..region.width).step_by(64) {
+            context.check_cancelled()?;
+            for x in start..start.saturating_add(64).min(region.width) {
+                values.push(value_at(region.x + x, region.y + y));
+            }
         }
     }
-    values
+    Ok(values)
 }
 
 fn mask_from_region(region: Region, values: Vec<f32>) -> Result<Mask, NodeError> {
@@ -1174,7 +1187,7 @@ fn mask_from_region(region: Region, values: Vec<f32>) -> Result<Mask, NodeError>
 
 fn mask_requested_region(mask: &Mask, context: &EvaluationContext) -> Result<Mask, NodeError> {
     let region = requested_region(mask.global_region(), context);
-    let values = region_values(region, |x, y| mask.pixel_global(x, y).unwrap_or(0.0));
+    let values = region_values(region, context, |x, y| mask.pixel_global(x, y).unwrap_or(0.0))?;
     mask_from_region(region, values)
 }
 
@@ -1184,7 +1197,7 @@ fn map_mask_region(
     mut map: impl FnMut(f32) -> f32,
 ) -> Result<Mask, NodeError> {
     let region = requested_region(mask.global_region(), context);
-    let values = region_values(region, |x, y| map(mask.pixel_global(x, y).unwrap_or(0.0)));
+    let values = region_values(region, context, |x, y| map(mask.pixel_global(x, y).unwrap_or(0.0)))?;
     mask_from_region(region, values)
 }
 
@@ -1222,12 +1235,12 @@ fn combine_masks(
         union_region(first.global_region(), second.global_region())?
     };
     let region = requested_region(bounds, context);
-    let values = region_values(region, |x, y| {
+    let values = region_values(region, context, |x, y| {
         operation(
             first.pixel_global(x, y).unwrap_or(0.0),
             second.pixel_global(x, y).unwrap_or(0.0),
         )
-    });
+    })?;
     mask_from_region(region, values)
 }
 
@@ -1268,7 +1281,7 @@ fn blur_mask(mask: &Mask, context: &EvaluationContext, radius: u32) -> Result<Ma
         return mask_requested_region(mask, context);
     }
     let radius = i64::from(radius);
-    let values = region_values(region, |x, y| {
+    let values = region_values(region, context, |x, y| {
         let mut total = 0.0;
         let mut count = 0.0;
         for offset_y in -radius..=radius {
@@ -1278,7 +1291,7 @@ fn blur_mask(mask: &Mask, context: &EvaluationContext, radius: u32) -> Result<Ma
             }
         }
         total / count
-    });
+    })?;
     mask_from_region(region, values)
 }
 
@@ -1299,7 +1312,7 @@ fn morphology_mask(
 ) -> Result<Mask, NodeError> {
     let region = requested_region(mask.global_region(), context);
     let radius = i64::from(radius);
-    let values = region_values(region, |x, y| {
+    let values = region_values(region, context, |x, y| {
         let mut value = outside;
         for offset_y in -radius..=radius {
             for offset_x in -radius..=radius {
@@ -1309,7 +1322,7 @@ fn morphology_mask(
             }
         }
         value
-    });
+    })?;
     mask_from_region(region, values)
 }
 
@@ -1509,6 +1522,7 @@ fn map_image_region(
     let region = requested_region(image.global_region(), context);
     let mut pixels = Vec::with_capacity(pixel_capacity(region));
     for y in 0..region.height {
+        context.check_cancelled()?;
         for x in 0..region.width {
             let pixel = image
                 .pixel_global(region.x + x, region.y + y)

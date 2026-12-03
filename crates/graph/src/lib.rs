@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use rawweave_core::{CoreError, NodeId};
 use rawweave_node_api::{
     EvaluationContext, ExecutionCapability, Inputs, LazyCondition, LazyInputGate, NodeDescriptor,
-    NodeError, NodeRegistry, NodeResult, ParameterType, ParameterValue, Value,
+    NodeError, NodeImplementationIdentity, NodeRegistry, NodeResult, ParameterType, ParameterValue,
+    Value,
 };
 use rawweave_rendering::{
     CacheKey, CancellationToken, CollectionError, CollectionScheduler, GraphRevision,
@@ -44,6 +45,39 @@ pub struct GraphEdge {
     pub from_port: String,
     pub to_node: NodeId,
     pub to_port: String,
+}
+
+/// The exact authored dependency cone of one output. Unlike a graph revision
+/// (or a hash), equality remains meaningful across undo, load and graph forks.
+#[derive(PartialEq)]
+pub struct OutputDependencyIdentity {
+    target: (NodeId, String),
+    nodes: BTreeMap<NodeId, OutputDependencyNode>,
+    artifact_store: Option<ArtifactStore>,
+}
+
+struct OutputDependencyNode {
+    node: GraphNode,
+    implementation: Option<NodeImplementationIdentity>,
+    inputs: Vec<GraphEdge>,
+    checkpoint: Option<(u32, Option<ArtifactId>)>,
+}
+
+impl PartialEq for OutputDependencyNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.implementation == other.implementation
+            && self.inputs == other.inputs
+            && self.checkpoint == other.checkpoint
+            && self.node == other.node
+            && self.node.parameters.values().zip(other.node.parameters.values()).all(
+                |(a, b)| match (a, b) {
+                    (ParameterValue::Float(a), ParameterValue::Float(b)) => {
+                        a.to_bits() == b.to_bits()
+                    }
+                    _ => true,
+                },
+            )
+    }
 }
 
 #[derive(Debug, Error)]
@@ -191,6 +225,17 @@ impl<'a> EvaluationState<'a> {
             visiting: BTreeSet::new(),
         }
     }
+
+    fn check_cancelled(&self) -> Result<(), GraphError> {
+        if self.cancellation.is_cancelled() {
+            return Err(CollectionError::Cancelled {
+                completed: 0,
+                total: 0,
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 
 impl Graph {
@@ -331,6 +376,77 @@ impl Graph {
         self.nodes.get(id)
     }
 
+    pub fn output_dependency_identity(
+        &self,
+        target: &str,
+        port: &str,
+    ) -> Option<OutputDependencyIdentity> {
+        let target = NodeId::from(target);
+        self.nodes.get(&target)?.descriptor.output(port)?;
+        let mut pending = vec![&target];
+        let mut incoming: HashMap<&NodeId, Vec<&GraphEdge>> = HashMap::new();
+        for edge in &self.edges {
+            incoming.entry(&edge.to_node).or_default().push(edge);
+        }
+        let mut nodes = BTreeMap::new();
+        let mut artifact_store = None;
+        while let Some(id) = pending.pop() {
+            if nodes.contains_key(id) {
+                continue;
+            }
+            let node = self.nodes.get(id)?;
+            let mut inputs: Vec<_> = incoming
+                .remove(id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|edge| {
+                    pending.push(&edge.from_node);
+                    edge.clone()
+                })
+                .collect();
+            inputs.sort_unstable_by(|a, b| a.to_port.cmp(&b.to_port));
+            let checkpoint = if node.descriptor.evaluation_policy == EvaluationPolicy::ManualCheckpoint {
+                self.checkpoints.lock().ok()?.get(id).map(|checkpoint| {
+                    let artifact = checkpoint.committed_artifact_id().cloned();
+                    if artifact.is_some() && artifact_store.is_none() {
+                        artifact_store = Some(self.artifact_store.clone());
+                    }
+                    (checkpoint.node_version, artifact)
+                })
+            } else {
+                None
+            };
+            let mut authored = node.clone();
+            // Lazy gating may omit an input at runtime. Only prune a literal if
+            // the normal evaluator always overwrites it with the wired value.
+            if node.descriptor.lazy_inputs.is_empty()
+                && node.descriptor.evaluation_policy == EvaluationPolicy::Automatic
+            {
+                authored.exposed_parameters.retain(|parameter| {
+                    node.descriptor.input(parameter).is_none()
+                        && inputs.iter().any(|edge| edge.to_port.as_str() == parameter.as_str())
+                });
+                for parameter in &authored.exposed_parameters {
+                    authored.parameters.remove(parameter);
+                }
+            }
+            nodes.insert(
+                id.clone(),
+                OutputDependencyNode {
+                    node: authored,
+                    implementation: self.registry.implementation_identity(&node.type_id),
+                    inputs,
+                    checkpoint,
+                },
+            );
+        }
+        Some(OutputDependencyIdentity {
+            target: (target, port.to_owned()),
+            nodes,
+            artifact_store,
+        })
+    }
+
     /// Conservative opt-in: geometry, masks, collections and unknown/custom
     /// operations must keep the full-size source and their original coordinates.
     pub fn supports_source_mip(&self, target: &str) -> bool {
@@ -343,9 +459,8 @@ impl Graph {
             let Some(node) = self.nodes.get(&id) else {
                 return false;
             };
-            if !node
-                .descriptor
-                .supports(ExecutionCapability::PointwisePreview)
+            if node.descriptor.evaluation_policy != EvaluationPolicy::Automatic
+                || !node.descriptor.supports(ExecutionCapability::PointwisePreview)
             {
                 return false;
             }
@@ -743,12 +858,14 @@ impl Graph {
         output_port: &str,
         context: &EvaluationContext,
     ) -> Result<Value, GraphError> {
-        let cancellation = CancellationToken::new();
-        self.evaluate_with_cancellation(node_id, output_port, context, &cancellation)
+        match context.cancellation.as_ref() {
+            Some(cancellation) => self.evaluate_with_cancellation(node_id, output_port, context, cancellation),
+            None => self.evaluate_with_cancellation(node_id, output_port, context, &CancellationToken::new()),
+        }
     }
 
-    /// Evaluate a graph while allowing collection-level member work to be
-    /// cancelled before or during scheduling.
+    /// Evaluate with one cooperative cancellation token across all reachable
+    /// nodes and collection members.
     pub fn evaluate_with_cancellation(
         &self,
         node_id: &NodeId,
@@ -768,6 +885,7 @@ impl Graph {
         }
         let mut state = EvaluationState::new(cancellation);
         let result = self.evaluate_node(node_id, Some(output_port), context, None, &mut state)?;
+        state.check_cancelled()?;
         result
             .result
             .outputs
@@ -1006,13 +1124,7 @@ impl Graph {
         generation_target: Option<&NodeId>,
         state: &mut EvaluationState<'_>,
     ) -> Result<EvaluatedNode, GraphError> {
-        if state.cancellation.is_cancelled() {
-            return Err(CollectionError::Cancelled {
-                completed: 0,
-                total: 0,
-            }
-            .into());
-        }
+        state.check_cancelled()?;
         let node = self
             .nodes
             .get(node_id)
@@ -1029,6 +1141,7 @@ impl Graph {
         if node.descriptor.supports(ExecutionCapability::MipInvariant) {
             execution_context.mip_level = 0;
         }
+        execution_context.cancellation = Some(state.cancellation.clone());
         let memo_key = MemoKey {
             node_id: node_id.clone(),
             requested_output: (node.descriptor.evaluation_policy
@@ -1152,6 +1265,7 @@ impl Graph {
                 });
             }
         }
+        state.check_cancelled()?;
         if node.descriptor.evaluation_policy == EvaluationPolicy::ManualCheckpoint
             && generation_target != Some(node_id)
         {
@@ -1171,6 +1285,7 @@ impl Graph {
                 dependency_hash,
                 node.descriptor.version,
             )?;
+            state.check_cancelled()?;
             let output = node.descriptor.output(requested_output).ok_or_else(|| {
                 GraphError::MissingPort {
                     node: node_id.clone(),
@@ -1234,6 +1349,7 @@ impl Graph {
             state.memo.insert(memo_key.clone(), evaluated.clone());
             return Ok(evaluated);
         }
+        state.check_cancelled()?;
         let diagnostics = std::env::var_os("RAWWEAVE_NODE_DIAGNOSTICS").is_some();
         let evaluation_started = diagnostics.then(std::time::Instant::now);
         let result = if node.type_id == "core.imageset-map"
@@ -1261,12 +1377,14 @@ impl Graph {
                     source,
                 })?
         };
+        state.check_cancelled()?;
         let evaluation_elapsed = evaluation_started.map(|started| started.elapsed());
         let hashing_started = diagnostics.then(std::time::Instant::now);
         let evaluated = EvaluatedNode {
             output_hash: hash_node_result(&result),
             result,
         };
+        state.check_cancelled()?;
         if let (Some(evaluation_elapsed), Some(hashing_started)) =
             (evaluation_elapsed, hashing_started)
         {
@@ -1371,6 +1489,7 @@ impl Graph {
                     }
                     let mut member_context = base_context.clone();
                     member_context.source_image_set = Some(singleton.clone());
+                    member_context.cancellation = Some(worker_cancellation.clone());
 
                     let mut upstream_hasher = StableHasher::default();
                     for (port, value) in &member_inputs {
@@ -1402,9 +1521,11 @@ impl Graph {
                     let instance = registry
                         .instantiate(&node_type)
                         .ok_or_else(|| format!("node type '{node_type}' is not registered"))?;
-                    let result = instance
-                        .evaluate(&member_inputs, parameters, &member_context)
-                        .map_err(|error| error.to_string())?;
+                    let result = instance.evaluate(&member_inputs, parameters, &member_context);
+                    if worker_cancellation.is_cancelled() {
+                        return Ok(member.clone());
+                    }
+                    let result = result.map_err(|error| error.to_string())?;
                     let output_set = result.outputs.values().find_map(|value| match value {
                         Value::ImageSet(set) => Some(set),
                         _ => None,

@@ -77,7 +77,7 @@ impl TileRequest {
     }
 }
 
-/// Cooperative cancellation shared by one collection evaluation.
+/// Cooperative cancellation shared by graph, collection, and preview work.
 #[derive(Clone, Debug, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,

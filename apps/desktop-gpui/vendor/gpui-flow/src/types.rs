@@ -45,6 +45,8 @@ pub struct HandleDef {
     pub offset: Option<f32>,
     /// Human-readable port description, rendered beside the socket.
     pub label: Option<SharedString>,
+    /// Optional socket ring color; the snapped socket uses the graph's active color.
+    pub color: Option<u32>,
     /// Whether this handle can accept/start connections. Default: true.
     pub is_connectable: bool,
 }
@@ -57,6 +59,7 @@ impl HandleDef {
             position,
             offset: None,
             label: None,
+            color: None,
             is_connectable: true,
         }
     }
@@ -68,6 +71,7 @@ impl HandleDef {
             position,
             offset: None,
             label: None,
+            color: None,
             is_connectable: true,
         }
     }
@@ -79,6 +83,11 @@ impl HandleDef {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    pub fn color(mut self, color: u32) -> Self {
+        self.color = Some(color);
         self
     }
 

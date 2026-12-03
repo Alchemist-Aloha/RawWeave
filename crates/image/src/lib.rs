@@ -120,6 +120,8 @@ pub enum ImageError {
     DimensionsOverflow,
     #[error("image preview mip must be in 0..=6")]
     InvalidPreviewMip,
+    #[error("image sampling cancelled")]
+    SamplingCancelled,
     #[error("image origin {origin:?} overflows dimensions {dimensions:?}")]
     OriginOverflow {
         origin: (u32, u32),
@@ -1541,8 +1543,19 @@ impl Image {
     /// Sample an origin-anchored source proxy for a verified pointwise preview.
     /// Coordinates/parameters for geometry nodes must not use this proxy.
     pub fn sample_mip(&self, mip: u8) -> Result<Self, ImageError> {
+        self.sample_mip_with_cancellation(mip, || false)
+    }
+
+    pub fn sample_mip_with_cancellation(
+        &self,
+        mip: u8,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Self, ImageError> {
         if mip > 6 {
             return Err(ImageError::InvalidPreviewMip);
+        }
+        if is_cancelled() {
+            return Err(ImageError::SamplingCancelled);
         }
         if mip == 0 {
             return Ok(self.clone());
@@ -1551,6 +1564,9 @@ impl Image {
         let dimensions = Dimensions::new(self.width.div_ceil(stride), self.height.div_ceil(stride));
         let mut pixels = Vec::with_capacity(dimensions.pixel_count()?);
         for y in 0..dimensions.height {
+            if is_cancelled() {
+                return Err(ImageError::SamplingCancelled);
+            }
             for x in 0..dimensions.width {
                 pixels.push(
                     self.pixel(x * stride, y * stride)

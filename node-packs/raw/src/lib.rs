@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rawweave_color::{
-    DisplayTransform as DisplayTransformTrait, MatrixWorkingSpaceTransform, PreviewSampling,
+    MatrixWorkingSpaceTransform, PreviewSampling,
     SceneLinearRGB, SrgbDisplayTransform, WorkingSpace, filmic_display_tone,
 };
 use rawweave_node_api::{
@@ -311,6 +311,7 @@ impl NodeInstance for RawDecode {
         _parameters: &Parameters,
         context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
+        context.check_cancelled()?;
         let frame = match inputs.get("bytes") {
             Some(Value::Bytes(bytes)) => self.decoder.decode(bytes).map_err(raw_error)?,
             Some(_) => return Err(NodeError::InvalidParameter("bytes".to_owned())),
@@ -324,6 +325,7 @@ impl NodeInstance for RawDecode {
                 }
             }
         };
+        context.check_cancelled()?;
         let lens_profile = frame.lens_profile().cloned().unwrap_or_else(|| {
             LensProfile::identity(
                 frame
@@ -364,23 +366,26 @@ impl NodeInstance for BlackLevel {
         &self,
         inputs: &Inputs,
         _parameters: &Parameters,
-        _context: &EvaluationContext,
+        context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let frame = raw_frame_input(inputs, "frame")?;
         validate_rgb_cfa(frame.mosaic())?;
         let mosaic = frame
             .mosaic()
-            .map_samples(|_, sample, color| {
-                let channel = cfa_channel(color).expect("validated RGB CFA");
-                let black = frame.black_levels()[channel];
-                let white = frame.white_levels()[channel];
-                let range = white - black;
-                if range > 0.0 {
-                    (sample - black) / range
-                } else {
-                    0.0
-                }
-            })
+            .map_samples_with_cancellation(
+                |_, sample, color| {
+                    let channel = cfa_channel(color).expect("validated RGB CFA");
+                    let black = frame.black_levels()[channel];
+                    let white = frame.white_levels()[channel];
+                    let range = white - black;
+                    if range > 0.0 {
+                        (sample - black) / range
+                    } else {
+                        0.0
+                    }
+                },
+                || context.is_cancelled(),
+            )
             .and_then(|mosaic| mosaic.with_clip_levels(Some([1.0; 3])))
             .map_err(raw_error)?;
         Ok(NodeResult::single("mosaic", Value::Mosaic(mosaic)))
@@ -394,7 +399,7 @@ impl NodeInstance for WhiteBalance {
         &self,
         inputs: &Inputs,
         parameters: &Parameters,
-        _context: &EvaluationContext,
+        context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let mosaic = mosaic_input(inputs, "mosaic")?;
         validate_rgb_cfa(&mosaic)?;
@@ -423,9 +428,10 @@ impl NodeInstance for WhiteBalance {
                 * (-temperature).exp2(),
         ];
         let balanced = mosaic
-            .map_samples(|_, sample, color| {
-                sample * gains[cfa_channel(color).expect("validated RGB CFA")]
-            })
+            .map_samples_with_cancellation(
+                |_, sample, color| sample * gains[cfa_channel(color).expect("validated RGB CFA")],
+                || context.is_cancelled(),
+            )
             .and_then(|balanced| {
                 let levels = balanced
                     .clip_levels()
@@ -444,7 +450,7 @@ impl NodeInstance for HighlightReconstruction {
         &self,
         inputs: &Inputs,
         parameters: &Parameters,
-        _context: &EvaluationContext,
+        context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let mosaic = mosaic_input(inputs, "mosaic")?;
         let threshold = float_parameter(parameters, "threshold", 1.0)?;
@@ -457,19 +463,22 @@ impl NodeInstance for HighlightReconstruction {
         match string_parameter(parameters, "method", "compress")? {
             "compress" => {}
             "reconstruct" => {
-                let recovered = reconstruct_highlights(&mosaic, threshold, strength)?;
+                let recovered = reconstruct_highlights(&mosaic, threshold, strength, context)?;
                 return Ok(NodeResult::single("mosaic", Value::Mosaic(recovered)));
             }
             _ => return Err(NodeError::InvalidParameter("method".to_owned())),
         }
         let recovered = mosaic
-            .map_samples(|_, sample, _| {
-                if sample > threshold {
-                    threshold + (sample - threshold) * strength
-                } else {
-                    sample
-                }
-            })
+            .map_samples_with_cancellation(
+                |_, sample, _| {
+                    if sample > threshold {
+                        threshold + (sample - threshold) * strength
+                    } else {
+                        sample
+                    }
+                },
+                || context.is_cancelled(),
+            )
             .map_err(raw_error)?;
         Ok(NodeResult::single("mosaic", Value::Mosaic(recovered)))
     }
@@ -515,6 +524,7 @@ impl NodeInstance for Demosaic {
         );
         let bayer = bayer_channels(&mosaic);
         for row in 0..dimensions.height {
+            context.check_cancelled()?;
             for column in 0..dimensions.width {
                 let x = column * scale;
                 let y = row * scale;
@@ -544,7 +554,7 @@ impl NodeInstance for CameraTransform {
         &self,
         inputs: &Inputs,
         parameters: &Parameters,
-        _context: &EvaluationContext,
+        context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let scene = scene_input(inputs, "scene")?;
         let working_space = working_space_parameter(parameters)?;
@@ -568,17 +578,17 @@ impl NodeInstance for CameraTransform {
                     } else {
                         profile.camera_to_xyz
                     };
-                    let xyz_pixels = scene
-                        .pixels()
-                        .iter()
-                        .map(|pixel| {
+                    let mut xyz_pixels = Vec::with_capacity(scene.pixels().len());
+                    for chunk in scene.pixels().chunks(4096) {
+                        context.check_cancelled()?;
+                        xyz_pixels.extend(chunk.iter().map(|pixel| {
                             [
                                 dot(matrix[0], *pixel),
                                 dot(matrix[1], *pixel),
                                 dot(matrix[2], *pixel),
                             ]
-                        })
-                        .collect();
+                        }));
+                    }
                     MatrixWorkingSpaceTransform::new(working_space)
                         .transform_xyz(scene.dimensions(), xyz_pixels)
                         .and_then(|converted| converted.with_sampling(scene.sampling()))
@@ -601,7 +611,7 @@ impl NodeInstance for LensCorrection {
         &self,
         inputs: &Inputs,
         _parameters: &Parameters,
-        _context: &EvaluationContext,
+        context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let scene = scene_input(inputs, "scene")?;
         let profile = match inputs.get("lens_profile") {
@@ -622,9 +632,10 @@ impl NodeInstance for LensCorrection {
             .map_or(dimensions, |sampling| sampling.full_dimensions);
         let stride = scene.sampling().map_or(1, |sampling| 1_u32 << sampling.mip);
         let scale = stride as f32;
-        let pixels = (0..height)
-            .flat_map(|y| {
-                (0..width).map(move |x| {
+        let mut pixels = Vec::with_capacity(scene.pixels().len());
+        for y in 0..height {
+            context.check_cancelled()?;
+            pixels.extend((0..width).map(|x| {
                     let nx = normalized_coordinate(x * stride, reference.width);
                     let ny = normalized_coordinate(y * stride, reference.height);
                     let radius_squared = nx * nx + ny * ny;
@@ -652,9 +663,8 @@ impl NodeInstance for LensCorrection {
                         + profile.vignette[2] * radius_squared.powi(3);
                     pixel.iter_mut().for_each(|channel| *channel *= vignette);
                     pixel
-                })
-            })
-            .collect();
+                }));
+        }
         let corrected = SceneLinearRGB::new(dimensions, pixels, scene.working_space())
             .and_then(|corrected| corrected.with_sampling(scene.sampling()))
             .map_err(|error| NodeError::Message(error.to_string()))?;
@@ -672,25 +682,26 @@ impl NodeInstance for DisplayTransform {
         &self,
         inputs: &Inputs,
         parameters: &Parameters,
-        _context: &EvaluationContext,
+        context: &EvaluationContext,
     ) -> Result<NodeResult, NodeError> {
         let scene = scene_input(inputs, "scene")?;
         let scene = match string_parameter(parameters, "tone", "none")? {
             "none" => scene,
             "filmic" => {
-                let pixels = scene
-                    .pixels()
-                    .iter()
-                    .map(|pixel| pixel.map(filmic_display_tone))
-                    .collect();
+                let mut pixels = Vec::with_capacity(scene.pixels().len());
+                for chunk in scene.pixels().chunks(4096) {
+                    context.check_cancelled()?;
+                    pixels.extend(chunk.iter().map(|pixel| pixel.map(filmic_display_tone)));
+                }
                 SceneLinearRGB::new(scene.dimensions(), pixels, scene.working_space())
                     .and_then(|toned| toned.with_sampling(scene.sampling()))
                     .map_err(|error| NodeError::Message(error.to_string()))?
             }
             _ => return Err(NodeError::InvalidParameter("tone".to_owned())),
         };
+        context.check_cancelled()?;
         let display = SrgbDisplayTransform
-            .transform(&scene)
+            .transform_with_cancellation(&scene, || context.is_cancelled())
             .map_err(|error| NodeError::Message(error.to_string()))?;
         Ok(NodeResult::single("display", Value::DisplayRGB(display)))
     }
@@ -771,6 +782,7 @@ fn reconstruct_highlights(
     mosaic: &Mosaic,
     threshold: f32,
     strength: f32,
+    context: &EvaluationContext,
 ) -> Result<Mosaic, NodeError> {
     validate_rgb_cfa(mosaic)?;
     let levels = mosaic.clip_levels().ok_or_else(|| {
@@ -789,13 +801,15 @@ fn reconstruct_highlights(
             .ok_or_else(|| NodeError::Message("unsupported CFA color".to_owned()))
     };
     let samples = mosaic.samples();
-    let mut rebuilt = samples.to_vec();
+    let mut rebuilt = Vec::with_capacity(samples.len());
     for y in 0..height {
+        context.check_cancelled()?;
         for x in 0..width {
             let index = y as usize * width as usize + x as usize;
             let own = channel_at(x, y)?;
             let value = samples[index];
             if value < clip[own] {
+                rebuilt.push(value);
                 continue;
             }
             let (mut sums, mut counts, mut brightest) = ([0.0_f32; 3], [0_u32; 3], value);
@@ -810,16 +824,16 @@ fn reconstruct_highlights(
                     }
                 }
             }
-            let means = (0..3)
-                .filter(|channel| counts[*channel] > 0)
-                .map(|channel| sums[channel] / counts[channel] as f32)
-                .collect::<Vec<_>>();
-            let estimate = if means.is_empty() {
-                brightest
-            } else {
-                means.iter().sum::<f32>() / means.len() as f32
-            };
-            rebuilt[index] = value + (estimate.max(value) - value) * strength;
+            let mut sum = 0.0;
+            let mut count = 0_u32;
+            for (sum_channel, count_channel) in sums.into_iter().zip(counts) {
+                if count_channel > 0 {
+                    sum += sum_channel / count_channel as f32;
+                    count += 1;
+                }
+            }
+            let estimate = if count == 0 { brightest } else { sum / count as f32 };
+            rebuilt.push(value + (estimate.max(value) - value) * strength);
         }
     }
     mosaic.with_samples(rebuilt).map_err(raw_error)

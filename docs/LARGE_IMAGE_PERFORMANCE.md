@@ -205,3 +205,52 @@ Verification after removal: RAW-node tests (4 unit + 12 integration), desktop te
 `feat/gpui-desktop` adds a separate native frontend. It evaluates the same CPU Rust graph, then uploads bounded BGRA bytes directly to GPUI's native image atlas for GPU scaling/composition. The new display path removes PNG encoding, URI transport and WebView decoding; it does not add a GPU RAW-processing chain or reuse the removed demosaic shader.
 Verification was a debug build on local X11, NVIDIA GeForce GTX 1070/NVIDIA driver (`software=false`), whole-image Preview quality, Fit with viewport-derived mip. The licensed 1349×2023 portrait visibly displayed in the real native window; RAW mip-2 regression checks 3040×2014 full bounds and 760×504 sampled upload dimensions. Source opening and graph evaluation run off the UI thread. Obsolete results are rejected, prior atlas entries released, and uploads limited to 128 MiB/8192 pixels per axis. Processing retains source buffers and graph caches.
 No GPU/native before-after latency, first-useful-frame timing, warm-cache sample series, peak RSS or frame-rate measurement was made. Therefore this proves hardware-backed native display, not near-realtime RAW editing or a measured speedup over Tauri. Larger 100% views need tiled GPU display; broad native feature parity and benchmarks remain outstanding. Reproducible build/run and test commands are in `apps/desktop-gpui/README.md`.
+
+## Native workflow interaction audit
+
+These are source-confirmed work paths, not ranked by measured milliseconds.
+The native graph polish was visually inspected with the 1349×2023 portrait in
+Fit (mip 1); a single screenshot is not a timing sample.
+
+| Priority | Work on the current path | Candidate fix |
+| --- | --- | --- |
+| P1 | `Editor::sync_flow` observes `FlowGraph` notifications used for pan, zoom, drag and selection. It clones nodes and edges, serializes the document before knowing what changed, clones the editor, and uses nested membership scans across the node and edge lists. Non-drag paths also serialize the document after synchronization. | Separate topology mutations, committed layout gestures, and viewport changes. Skip document reconciliation for viewport-only notifications and capture one move snapshot at the gesture boundary. Measure UI-thread callback time and serialization count. |
+| P1 | `GeometryHelper::configure` keys input thumbnails by selected node, global graph revision and source generation. It drops the current thumbnail and `Session::image_input_preview` evaluates its upstream input at mip 0 before downsampling. Editing the selected node's own parameters can restart that same upstream work. | Key by input target, upstream dependency identity and source generation; skip hidden helpers and retain the texture if its input did not change. Separate a full-geometry query from proxy generation where the engine can provide correct dimensions and origin. |
+| P1 | `Session::preview` and the geometry helper check their token around `Session::evaluate`; the `EditorCore::evaluate` call creates a different graph cancellation token. Changing targets or values can therefore reject stale results without interrupting the old evaluation. `Viewers::set_session` also requests every visible pane, regardless of which outputs the edit affects. | Pass the preview token through to graph evaluation, verify cooperative checks in expensive nodes, and schedule only changed output dependencies. Count superseded work and time-to-useful-frame for A and B separately. |
+| P2 | `render_graph_node` resolves display labels by scanning peer nodes per card. `FlowGraph` culls against window rather than canvas dimensions, and the shell constructs library rows even outside Workflow or with the dock hidden. | Compute labels once per topology/locale change and use measured canvas bounds for culling. Build the library only when visible; virtualize if large node packs justify it. |
+| P2 | `Editor::open_path` starts Browse thumbnail decoding even while Workflow is active. `native_scopes::render_frame` computes scope analysis for each accepted mip even if scopes and clipping are off. | Keep folder metadata ready, but defer thumbnail and scope work until their surface needs it. Preserve GPU resource release and test showing the surface again. |
+
+Profile the first three paths separately: a deterministic graph with 50 and 200
+nodes for pan/zoom/drag (median and p95 UI callback and frame time); then one
+licensed JPEG and one licensed RAW using Fit and one fixed mip for selected-node
+geometry and A/B preview requests. Record release build, source dimensions,
+target/region/quality/mip, cache state and sample count. Time cold source open,
+first useful frame, refinement, warm repeat and one committed edit separately;
+log evaluations and uploads per action. Do not use the removed Tauri benchmark
+as the native baseline.
+
+### Audit fixes
+
+- Navigation, selection and drag motion no longer serialize or reconcile the
+  graph. Drag motion only changes the canvas projection; release compares the
+  moved positions and records one document snapshot for a real move. Rendering
+  culls against the embedded canvas, retains crossing wires, caches frame
+  names until topology/locale changes, and skips the library when hidden.
+- Selected input helpers retain thumbnails by source and upstream dependency
+  identity. Hidden or off-canvas controls do not queue work. Exact proxy paths
+  retain full dimensions and origin without evaluating at mip 0; unsupported
+  paths still evaluate once at full size for correct geometry.
+- After graph edits, A/B previews refresh only when each visible target's
+  dependency identity changes. Superseded work shares the graph cancellation token and checks it
+  during scheduling, supported CPU node/pixel loops, and display conversion.
+  Stale frames remain rejected; nodes without inner cancellation checks can
+  still run to their next graph boundary.
+- Folder metadata can be ready in Workflow, but Browse thumbnail decoding
+  starts only when Browse is visible. Hidden scopes and disabled clipping do
+  not analyze new frames. Reopening scopes analyzes the held frame without
+  scheduling graph evaluation.
+
+Focused regressions assert work avoided, retained frames, origin and mip
+correctness, cancellation during active node work, and stale-result rejection.
+These are work-count and correctness checks; no before/after frame-time or
+end-to-end latency benchmark was run.

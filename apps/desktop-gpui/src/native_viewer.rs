@@ -1,5 +1,5 @@
 //! Native display surfaces. Graph processing remains in Session/Rust nodes.
-use crate::native_scopes::{AnalyzedFrame, Scopes, render_frame, upload_raster};
+use crate::native_scopes::{Scopes, analyze_frame, upload_raster};
 use crate::native_theme as t;
 use gpui_kit::Size;
 use gpui_kit::component::{
@@ -11,6 +11,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use rawweave_graph::OutputDependencyIdentity;
 use rawweave_gpui::i18n::{Locale, message, tr};
 use rawweave_gpui::viewer::{
     Comparison, SurfaceTransform, Target, ViewerModel, display_difference,
@@ -24,8 +25,11 @@ struct Pane {
     image: Option<Arc<RenderImage>>,
     frame: Option<Arc<PreviewFrame>>,
     analysis: Option<Arc<ScopeAnalysis>>,
+    analysis_work: Option<(bool, CancellationToken)>,
+    analysis_error: Option<String>,
     clip_image: Option<Arc<RenderImage>>,
     image_target: Option<Target>,
+    requested_dependency: Option<OutputDependencyIdentity>,
     viewport: Size<Pixels>,
     ratio: f32,
     zoom: Option<f32>,
@@ -46,8 +50,11 @@ impl Default for Pane {
             image: None,
             frame: None,
             analysis: None,
+            analysis_work: None,
+            analysis_error: None,
             clip_image: None,
             image_target: None,
+            requested_dependency: None,
             viewport: size(px(600.0), px(600.0)),
             ratio: 1.0,
             zoom: None,
@@ -90,14 +97,35 @@ impl Pane {
             let _ = window.drop_image(image);
         }
         self.frame = None;
-        self.analysis = None;
-        if let Some(image) = self.clip_image.take() {
-            let _ = window.drop_image(image);
-        }
+        self.clear_analysis(window);
         self.image_target = None;
+        self.requested_dependency = None;
         self.loaded_mip = None;
         self.requested_mip = None;
         self.loading = false;
+    }
+
+    fn cancel_analysis(&mut self) {
+        if let Some((_, token)) = self.analysis_work.take() {
+            token.cancel();
+        }
+    }
+
+    fn clear_analysis(&mut self, window: &mut Window) {
+        self.cancel_analysis();
+        self.analysis = None;
+        self.analysis_error = None;
+        self.drop_clipping(window);
+    }
+
+    fn drop_clipping(&mut self, window: &mut Window) {
+        if let Some(image) = self.clip_image.take() {
+            let _ = window.drop_image(image);
+        }
+    }
+
+    fn needs_mip(&self, mip: u8) -> bool {
+        self.requested_mip.or(self.loaded_mip) != Some(mip)
     }
 }
 
@@ -187,17 +215,31 @@ impl Viewers {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let source_changed = match (&self.session.source, &session.source) {
+            (Some(previous), Some(current)) => !previous.same_pixels(current),
+            (None, None) => false,
+            _ => true,
+        };
         self.session = session;
-        if reset {
+        if reset || source_changed {
             for pane in &mut self.panes {
                 pane.clear(window);
-                pane.pan = point(px(0.0), px(0.0));
-                pane.zoom = None;
+                if reset {
+                    pane.pan = point(px(0.0), px(0.0));
+                    pane.zoom = None;
+                }
             }
+            self.clear_difference(window);
+            if self.session.source.is_none() {
+                for pane in &mut self.panes {
+                    pane.status = tr(self.locale, "Select a source image").into();
+                }
+            }
+        }
+        if reset {
             let mode = self.model.mode;
             self.model = ViewerModel::default();
             self.model.mode = mode;
-            self.clear_difference(window);
             // A new source under an overlay starts registered, not as two fits.
             self.link_view(self.active, window, cx);
         }
@@ -222,7 +264,10 @@ impl Viewers {
             self.clear_difference(window);
         }
         self.scopes.update(cx, |scopes, cx| {
-            scopes.set_enabled(enabled && self.scopes_visible, window, cx)
+            scopes.set_enabled(enabled && self.scopes_visible, window, cx);
+            if !enabled {
+                scopes.set_analysis(None, String::new(), None, window, cx);
+            }
         });
         cx.notify();
     }
@@ -236,6 +281,10 @@ impl Viewers {
     pub fn cancel_all(&mut self) {
         for pane in &mut self.panes {
             pane.token.cancel();
+            pane.cancel_analysis();
+            if pane.loading {
+                pane.status = tr(self.locale, "Cancelled").into();
+            }
             pane.loading = false;
             pane.requested_mip = None;
         }
@@ -254,17 +303,102 @@ impl Viewers {
         if !self.enabled {
             return;
         }
-        for pane in 0..2 {
-            if self.visible(pane) {
-                self.request(pane, window, cx);
-            } else if let Some(pane) = self.panes.get_mut(pane) {
-                pane.clear(window);
+        for index in 0..self.panes.len() {
+            if self.visible(index) {
+                let dependency = self.dependency(index);
+                let pane = &self.panes[index];
+                if dependency != pane.requested_dependency
+                    || (dependency.is_none() && self.model.targets[index].is_some())
+                {
+                    self.request_dependency(index, dependency, window, cx);
+                }
+            } else {
+                self.panes[index].clear(window);
             }
         }
         self.sync_scopes(window, cx);
+        self.refresh_difference(window, cx);
         cx.notify();
     }
+
+    fn dependency(&self, index: usize) -> Option<OutputDependencyIdentity> {
+        let (node, port) = self.model.targets.get(index)?.as_ref()?;
+        self.session.editor.graph().output_dependency_identity(node, port)
+    }
+
     fn sync_scopes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for index in 0..self.panes.len() {
+            self.update_frame_analysis(index, window, cx);
+        }
+        self.publish_scopes(window, cx);
+    }
+
+    fn update_frame_analysis(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let clipping = self.enabled && self.visible(index) && self.clipping;
+        let scopes = self.enabled && self.scopes_visible && index == self.active;
+        let pane = &mut self.panes[index];
+        if !clipping {
+            pane.drop_clipping(window);
+        }
+        if !scopes && !clipping {
+            pane.cancel_analysis();
+            return;
+        }
+        if pane.analysis_work.as_ref().is_some_and(|(pending_clip, _)| *pending_clip != clipping) {
+            pane.cancel_analysis();
+        }
+        if pane.analysis_work.is_some()
+            || pane.analysis_error.is_some()
+            || (pane.analysis.is_some() && (!clipping || pane.clip_image.is_some()))
+        {
+            return;
+        }
+        let Some(frame) = pane.frame.clone() else {
+            return;
+        };
+        let id = pane.frame_id;
+        let existing = pane.analysis.clone();
+        let token = CancellationToken::new();
+        let worker_token = token.clone();
+        pane.analysis_work = Some((clipping, token.clone()));
+        let task = cx.background_executor().spawn(async move {
+            analyze_frame(&frame, existing, &worker_token, clipping)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let pane = &mut this.panes[index];
+                if token.is_cancelled() || pane.frame_id != id {
+                    return;
+                }
+                pane.analysis_work = None;
+                match result.and_then(|data| {
+                    Ok((data.analysis, data.clipping.map(upload_raster).transpose()?))
+                }) {
+                    Ok((analysis, clipping)) => {
+                        pane.analysis = Some(analysis);
+                        pane.clip_image = clipping;
+                    }
+                    Err(error) => {
+                        pane.analysis_error = Some(error.clone());
+                        if this.model.mode == Comparison::Difference && this.clipping {
+                            this.difference_error = Some(error);
+                        }
+                    }
+                }
+                this.publish_scopes(window, cx);
+                this.refresh_difference(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn publish_scopes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.enabled || !self.scopes_visible {
+            return;
+        }
+        let error = self.panes.get(self.active).and_then(|pane| pane.analysis_error.clone());
         let analysis = self
             .panes
             .get(self.active)
@@ -287,16 +421,59 @@ impl Viewers {
             })
             .unwrap_or_default();
         self.scopes.update(cx, |scopes, cx| {
-            scopes.set_analysis(analysis, label, window, cx)
+            scopes.set_analysis(analysis, label, error, window, cx)
         });
     }
+
+    fn set_scopes_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.scopes_visible = visible;
+        if !visible {
+            self.scopes.update(cx, |scopes, cx| {
+                scopes.set_enabled(false, window, cx);
+                scopes.set_analysis(None, String::new(), None, window, cx);
+            });
+        } else if let Some(pane) = self.panes.get_mut(self.active) {
+            pane.analysis_error = None;
+        }
+        self.sync_scopes(window, cx);
+        if visible && self.enabled {
+            self.scopes.update(cx, |scopes, cx| scopes.set_enabled(true, window, cx));
+        }
+        cx.notify();
+    }
+
+    fn set_clipping(&mut self, clipping: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.clipping = clipping;
+        self.clear_difference(window);
+        for pane in &mut self.panes {
+            pane.analysis_error = None;
+        }
+        self.sync_scopes(window, cx);
+        self.refresh_difference(window, cx);
+        cx.notify();
+    }
+
     fn request(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_dependency(index, self.dependency(index), window, cx);
+    }
+
+    fn request_dependency(
+        &mut self,
+        index: usize,
+        dependency: Option<OutputDependencyIdentity>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enabled || !self.visible(index) {
+            return;
+        }
         let Some(target) = self.model.targets.get(index).cloned().flatten() else {
             if let Some(pane) = self.panes.get_mut(index) {
                 pane.clear(window);
                 pane.status = tr(self.locale, "Select a source image").into();
             }
             self.clear_difference(window);
+            self.sync_scopes(window, cx);
             cx.notify();
             return;
         };
@@ -305,7 +482,6 @@ impl Viewers {
             return;
         };
         pane.token.cancel();
-        pane.token = CancellationToken::new();
         let Some(generation) = pane.generation.checked_add(1) else {
             pane.status = "Preview counter exhausted".into();
             return;
@@ -313,8 +489,10 @@ impl Viewers {
         pane.generation = generation;
         if pane.image_target.as_ref() != Some(&target) {
             pane.clear(window);
-            pane.token = CancellationToken::new();
         }
+        pane.token = CancellationToken::new();
+        pane.requested_dependency = dependency;
+
         let mip = pane.mip(dimensions);
         let coarse =
             if dimensions.is_some_and(|d| u64::from(d.width) * u64::from(d.height) >= 1_000_000) {
@@ -327,14 +505,14 @@ impl Viewers {
         pane.status = tr(self.locale, "Rendering…").into();
         let token = pane.token.clone();
         let mut snapshot = self.session.clone();
-        snapshot.target = target.clone();
+        snapshot.target = target;
         snapshot.mask_display = pane.mask_display;
-        let first = snapshot.clone();
+        let snapshot = Arc::new(snapshot);
+        let first = Arc::clone(&snapshot);
         let first_token = token.clone();
-        let clipping = self.clipping;
         let task = cx
             .background_executor()
-            .spawn(async move { render_frame(&first, coarse, &first_token, clipping) });
+            .spawn(async move { first.preview(coarse, &first_token) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let accepted = this
@@ -353,7 +531,7 @@ impl Viewers {
             }
             let task = cx
                 .background_executor()
-                .spawn(async move { render_frame(&snapshot, mip, &token, clipping) });
+                .spawn(async move { snapshot.preview(mip, &token) });
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.accept(index, generation, mip, result, window, cx);
@@ -371,7 +549,7 @@ impl Viewers {
         index: usize,
         generation: u64,
         mip: u8,
-        result: Result<AnalyzedFrame, String>,
+        result: Result<PreviewFrame, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -381,12 +559,12 @@ impl Viewers {
         if pane.generation != generation || pane.token.is_cancelled() {
             return false;
         }
-        match result.and_then(|result| {
-            let image = upload(&result.frame)?;
-            let clip = result.clipping.map(upload_raster).transpose()?;
-            Ok((result.frame, result.analysis, image, clip))
+        match result.and_then(|frame| {
+            let image = upload(&frame)?;
+            Ok((frame, image))
         }) {
-            Ok((frame, analysis, image, clip)) => {
+            Ok((frame, image)) => {
+                pane.clear_analysis(window);
                 if let Some(previous) = pane.image.replace(image) {
                     let _ = window.drop_image(previous);
                 }
@@ -395,11 +573,6 @@ impl Viewers {
                     frame.full_dimensions.width, frame.full_dimensions.height, mip
                 );
                 pane.frame = Some(Arc::new(frame));
-                pane.analysis = Some(analysis);
-                if let Some(old) = pane.clip_image.take() {
-                    let _ = window.drop_image(old);
-                }
-                pane.clip_image = clip;
                 pane.image_target = self.model.targets.get(index).cloned().flatten();
                 pane.loaded_mip = Some(mip);
                 pane.loading = pane.requested_mip != Some(mip);
@@ -407,12 +580,19 @@ impl Viewers {
                     pane.requested_mip = None;
                 }
                 pane.frame_id = pane.frame_id.saturating_add(1);
+                if self.clipping {
+                    self.clear_difference(window);
+                }
                 self.refresh_difference(window, cx);
                 self.sync_scopes(window, cx);
                 cx.notify();
                 true
             }
             Err(error) => {
+                if pane.requested_mip.is_some_and(|requested| requested != mip) {
+                    // A proxy can fail independently of the requested mip.
+                    return true;
+                }
                 pane.status = message(self.locale, "Preview failed: {error}", &[("error", &error)]);
                 pane.loading = false;
                 pane.requested_mip = None;
@@ -445,7 +625,7 @@ impl Viewers {
         pane.viewport = viewport;
         pane.ratio = ratio;
         let mip = pane.mip(source);
-        if pane.requested_mip != Some(mip) && pane.loaded_mip != Some(mip) {
+        if pane.needs_mip(mip) {
             self.request(index, window, cx);
         }
         self.refresh_difference(window, cx);
@@ -501,6 +681,9 @@ impl Viewers {
             return None;
         }
         let [a, b] = &self.panes;
+        if self.clipping && (a.clip_image.is_none() || b.clip_image.is_none()) {
+            return None;
+        }
         let frames = [a.frame.clone()?, b.frame.clone()?];
         let source = self.session.source.as_ref().map(Source::dimensions);
         let dimensions = Dimensions::new(
@@ -797,7 +980,7 @@ impl Viewers {
             pane.zoom = zoom;
             pane.pan = pan;
             let mip = pane.mip(source);
-            if pane.loaded_mip != Some(mip) && pane.requested_mip != Some(mip) {
+            if pane.needs_mip(mip) {
                 request = Some(index);
             }
         }
@@ -834,7 +1017,7 @@ impl Viewers {
                 });
             pane.zoom = zoom.map(|z| z.clamp((fit / 4.0).clamp(0.000001, 0.1), 8.0));
             let mip = pane.mip(source);
-            if pane.loaded_mip != Some(mip) && pane.requested_mip != Some(mip) {
+            if pane.needs_mip(mip) {
                 self.request(index, window, cx);
             }
         }
@@ -1306,11 +1489,7 @@ impl Render for Viewers {
                                         tr(self.locale, "Show Scopes")
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.scopes_visible = !this.scopes_visible;
-                                        this.scopes.update(cx, |scopes, cx| {
-                                            scopes.set_enabled(this.scopes_visible, window, cx)
-                                        });
-                                        cx.notify();
+                                        this.set_scopes_visible(!this.scopes_visible, window, cx);
                                     })),
                             )
                             .child(
@@ -1318,17 +1497,7 @@ impl Render for Viewers {
                                     .label(tr(self.locale, "Clipping"))
                                     .checked(self.clipping)
                                     .on_click(cx.listener(|this, enabled, window, cx| {
-                                        this.clipping = *enabled;
-                                        this.clear_difference(window);
-                                        if !this.clipping {
-                                            for pane in &mut this.panes {
-                                                if let Some(image) = pane.clip_image.take() {
-                                                    let _ = window.drop_image(image);
-                                                }
-                                            }
-                                        }
-                                        this.request_all(window, cx);
-                                        cx.notify();
+                                        this.set_clipping(*enabled, window, cx);
                                     })),
                             ),
                     )
@@ -1575,5 +1744,161 @@ mod ui_tests {
         .unwrap();
         assert_eq!(cx.update(|cx| viewers.read(cx).wipe), wiped);
         assert_ne!(cx.update(|cx| viewers.read(cx).panes[0].pan), pan_before);
+    }
+
+    fn exposure_session() -> rawweave_gpui::Session {
+        use rawweave_gpui::{Session, Source};
+        use rawweave_image::Image;
+
+        let mut session = Session::default();
+        let source = Image::from_pixels(4, 2, vec![[0.5, 0.5, 0.5, 1.0]; 8]).unwrap();
+        session.attach(Source::Ordinary(source)).unwrap();
+        session.editor.add_node("edit", "core.exposure").unwrap();
+        session
+            .editor
+            .disconnect("input", "image", "output", "image")
+            .unwrap();
+        session.editor.connect("input", "image", "edit", "image").unwrap();
+        session.editor.connect("edit", "image", "output", "image").unwrap();
+        session
+    }
+
+    #[gpui_kit::test]
+    fn only_affected_visible_viewers_request_replacement_frames(cx: &mut TestAppContext) {
+        use rawweave_node_api::ParameterValue;
+
+        let (handle, viewers) = viewer_window(cx);
+        let mut session = exposure_session();
+        session.editor.add_node("unrelated", "core.exposure").unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            viewers.update(cx, |viewers, cx| {
+                viewers.set_mode(Comparison::Horizontal, window, cx);
+                viewers.set_session(session.clone(), true, window, cx);
+                let [a, b] = viewers.panes.each_ref().map(|pane| pane.generation);
+                let a_token = viewers.panes[0].token.clone();
+                let b_token = viewers.panes[1].token.clone();
+
+                session
+                    .editor
+                    .set_node_parameter("unrelated", "exposure", ParameterValue::Float(1.0))
+                    .unwrap();
+                viewers.set_session(session.clone(), false, window, cx);
+                assert_eq!(viewers.panes.each_ref().map(|pane| pane.generation), [a, b]);
+                assert!(!a_token.is_cancelled() && !b_token.is_cancelled());
+
+                session
+                    .editor
+                    .set_node_parameter("edit", "exposure", ParameterValue::Float(1.0))
+                    .unwrap();
+                viewers.set_session(session, false, window, cx);
+                assert_eq!(viewers.panes.each_ref().map(|pane| pane.generation), [a, b + 1]);
+                assert!(!a_token.is_cancelled() && b_token.is_cancelled());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hidden_analysis_resumes_on_latest_frame_without_a_graph_request(cx: &mut TestAppContext) {
+        use rawweave_node_api::ParameterValue;
+        use std::sync::Arc;
+
+        let (handle, viewers) = viewer_window(cx);
+        let mut session = exposure_session();
+        cx.update_window(handle, |_, window, cx| {
+            viewers.update(cx, |viewers, cx| {
+                viewers.set_scopes_visible(false, window, cx);
+                viewers.set_session(session.clone(), true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let original = cx.update(|cx| {
+            let pane = &viewers.read(cx).panes[0];
+            assert!(pane.analysis.is_none() && pane.analysis_work.is_none());
+            pane.frame.clone().unwrap()
+        });
+        session
+            .editor
+            .set_node_parameter("edit", "exposure", ParameterValue::Float(1.0))
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            viewers.update(cx, |viewers, cx| viewers.set_session(session, false, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let generation = cx.update_window(handle, |_, window, cx| {
+            viewers.update(cx, |viewers, cx| {
+                let pane = &viewers.panes[0];
+                assert!(!Arc::ptr_eq(&original, pane.frame.as_ref().unwrap()));
+                assert!(pane.analysis.is_none() && pane.analysis_work.is_none());
+                let generation = pane.generation;
+                viewers.set_scopes_visible(true, window, cx);
+                generation
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let analysis = cx.update_window(handle, |_, window, cx| {
+            viewers.update(cx, |viewers, cx| {
+                let pane = &viewers.panes[0];
+                assert_eq!(pane.generation, generation);
+                let analysis = pane.analysis.clone().unwrap();
+                assert_eq!(analysis.highlight_count, 8);
+                viewers.set_clipping(true, window, cx);
+                analysis
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            viewers.update(cx, |viewers, cx| {
+                let pane = &viewers.panes[0];
+                assert_eq!(pane.generation, generation);
+                assert!(Arc::ptr_eq(&analysis, pane.analysis.as_ref().unwrap()));
+                assert!(pane.clip_image.is_some());
+                viewers.set_scopes_visible(false, window, cx);
+                viewers.set_clipping(false, window, cx);
+                assert!(viewers.panes[0].clip_image.is_none());
+                assert_eq!(viewers.panes[0].generation, generation);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn preview_rejects_stale_and_cancelled_work_but_refines_a_failed_proxy(cx: &mut TestAppContext) {
+        use rawweave_gpui::PreviewFrame;
+        use rawweave_image::Dimensions;
+
+        let (handle, viewers) = viewer_window(cx);
+        let frame = || {
+            let dimensions = Dimensions::new(1, 1);
+            PreviewFrame::from_pixels(dimensions, dimensions, [[1.0; 4]].into_iter())
+        };
+        cx.update_window(handle, |_, window, cx| {
+            viewers.update(cx, |viewers, cx| {
+                viewers.set_scopes_visible(false, window, cx);
+                let pane = &mut viewers.panes[0];
+                pane.generation = 2;
+                // Opening the empty viewer can clear the pane during layout.
+                // A real preview request always installs a fresh token.
+                pane.token = rawweave_rendering::CancellationToken::new();
+                pane.loading = true;
+                pane.requested_mip = Some(0);
+                assert!(!viewers.accept(0, 1, 0, frame(), window, cx));
+                assert!(viewers.panes[0].frame.is_none());
+                assert!(viewers.accept(0, 2, 1, Err("broken proxy".into()), window, cx));
+                assert!(viewers.panes[0].loading);
+                assert!(viewers.accept(0, 2, 0, frame(), window, cx));
+                assert_eq!(viewers.panes[0].loaded_mip, Some(0));
+                assert!(!viewers.panes[0].loading);
+                let current_frame = viewers.panes[0].frame_id;
+                viewers.cancel_all();
+                assert!(!viewers.accept(0, 2, 0, frame(), window, cx));
+                assert_eq!(viewers.panes[0].frame_id, current_frame);
+            });
+        })
+        .unwrap();
     }
 }

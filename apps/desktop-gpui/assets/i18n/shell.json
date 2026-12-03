@@ -1,4 +1,267 @@
 {
+  "Choose node": [
+    "选择节点", "選擇節點", "Elegir nodo", "Choisir un nœud", "Knoten wählen", "Escolher nó", "ノードを選択", "노드 선택", "Выбрать узел"
+  ],
+  "Select a node to connect its ports": [
+    "选择节点以连接端口", "選擇要連接連接埠的節點", "Selecciona un nodo para conectar sus puertos",
+    "Sélectionnez un nœud pour connecter ses ports", "Wähle einen Knoten, um seine Anschlüsse zu verbinden",
+    "Selecione um nó para conectar suas portas", "接続するポートのあるノードを選択", "포트를 연결할 노드를 선택하세요",
+    "Выберите узел для подключения его портов"
+  ],
+  "No nodes with ports": [
+    "没有带端口的节点", "沒有帶連接埠的節點", "No hay nodos con puertos", "Aucun nœud doté de ports",
+    "Keine Knoten mit Anschlüssen", "Nenhum nó com portas", "ポートのあるノードがありません", "포트가 있는 노드가 없습니다",
+    "Нет узлов с портами"
+  ],
+  "Selection or workflow changed; reopen the action": [
+    "选择或工作流已更改；请重新打开操作。", "選取內容或工作流程已變更；請重新開啟操作。",
+    "La selección o el flujo cambió; vuelve a abrir la acción.", "La sélection ou le flux a changé ; rouvrez l’action.",
+    "Auswahl oder Workflow geändert. Öffne die Aktion erneut.", "A seleção ou o fluxo mudou; abra a ação novamente.",
+    "選択またはワークフローが変更されました。操作を開き直してください。", "선택 또는 워크플로가 변경되었습니다. 작업을 다시 여세요.",
+    "Выбор или процесс изменился; откройте действие снова."
+  ],
+  "{from} to {to}": [
+    "{from} 到 {to}", "{from} 到 {to}", "De {from} a {to}", "De {from} à {to}", "{from} nach {to}",
+    "De {from} para {to}", "{from} から {to} へ", "{from}에서 {to}(으)로", "От {from} к {to}"
+  ],
+  "Ports": [
+    "端口", "連接埠", "Puertos", "Ports", "Anschlüsse", "Portas", "ポート", "포트", "Порты"
+  ],
+  "Choose a port, then a compatible destination": [
+    "选择端口，再选择兼容目标", "選擇連接埠，再選擇相容目標", "Elige un puerto y luego un destino compatible",
+    "Choisissez un port, puis une destination compatible", "Wähle einen Anschluss und dann ein kompatibles Ziel",
+    "Escolha uma porta e depois um destino compatível", "ポートを選び、接続できる相手を選択", "포트를 선택한 후 호환되는 연결 대상을 선택하세요",
+    "Выберите порт, затем совместимый порт для подключения"
+  ],
+  "Actions": [
+    "操作", "操作", "Acciones", "Actions", "Aktionen", "Ações", "操作", "작업", "Действия"
+  ],
+  "Selection actions": [
+    "所选项目的操作", "選取項目的操作", "Acciones de la selección", "Actions sur la sélection", "Aktionen für die Auswahl",
+    "Ações da seleção", "選択項目の操作", "선택 항목 작업", "Действия с выбранным"
+  ],
+  "Delete {node}": [
+    "删除 {node}", "刪除 {node}", "Eliminar {node}", "Supprimer {node}", "{node} löschen",
+    "Excluir {node}", "{node} を削除", "{node} 삭제", "Удалить {node}"
+  ],
+  "Delete {count} selected nodes": [
+    "删除选中的 {count} 个节点", "刪除選取的 {count} 個節點", "Eliminar nodos seleccionados ({count})",
+    "Supprimer les nœuds sélectionnés ({count})", "Ausgewählte Knoten löschen ({count})", "Excluir nós selecionados ({count})",
+    "選択中のノードを削除（{count} 個）", "선택한 노드 삭제({count}개)", "Удалить выбранные узлы ({count})"
+  ],
+  "Disconnect {connection}": [
+    "断开 {connection}", "中斷 {connection}", "Desconectar {connection}", "Déconnecter {connection}", "{connection} trennen",
+    "Desconectar {connection}", "{connection} の接続を解除", "{connection} 연결 해제", "Разъединить {connection}"
+  ],
+  "Disconnect {count} selected links": [
+    "断开选中的 {count} 条连线", "中斷選取的 {count} 條連線", "Desconectar enlaces seleccionados ({count})",
+    "Supprimer les liaisons sélectionnées ({count})", "Ausgewählte Verbindungen trennen ({count})",
+    "Desconectar ligações selecionadas ({count})", "選択中の接続を解除（{count} 本）", "선택한 연결 해제({count}개)",
+    "Разъединить выбранные связи ({count})"
+  ],
+  "Delete selection": [
+    "删除所选项", "刪除選取項目", "Eliminar selección", "Supprimer la sélection", "Auswahl löschen",
+    "Excluir seleção", "選択項目を削除", "선택 항목 삭제", "Удалить выбранное"
+  ],
+  "Input: {port}": [
+    "输入：{port}", "輸入：{port}", "Entrada: {port}", "Entrée : {port}", "Eingang: {port}",
+    "Entrada: {port}", "入力：{port}", "입력: {port}", "Вход: {port}"
+  ],
+  "Output: {port}": [
+    "输出：{port}", "輸出：{port}", "Salida: {port}", "Sortie : {port}", "Ausgang: {port}",
+    "Saída: {port}", "出力：{port}", "출력: {port}", "Выход: {port}"
+  ],
+  "{destination} (replaces {driver})": [
+    "{destination}（替换 {driver}）", "{destination}（取代 {driver}）", "{destination} (reemplaza a {driver})",
+    "{destination} (remplace {driver})", "{destination} (ersetzt {driver})", "{destination} (substitui {driver})",
+    "{destination}（{driver} を置き換え）", "{destination}({driver} 대체)", "{destination} (заменяет {driver})"
+  ],
+  "No compatible destinations": [
+    "没有兼容目标", "沒有相容目標", "No hay destinos compatibles", "Aucune destination compatible", "Keine kompatiblen Ziele",
+    "Nenhum destino compatível", "接続できる相手がありません", "호환되는 연결 대상이 없습니다", "Нет совместимых портов"
+  ],
+  "Connect after": [
+    "连接到所选节点之后", "接到選取節點之後", "Conectar después", "Connecter à la suite", "Dahinter anschließen",
+    "Conectar depois", "後ろに接続", "뒤에 연결", "Подключить следом"
+  ],
+  "Insert on wire": [
+    "插入连线", "插入連線", "Insertar en el enlace", "Insérer dans la liaison", "In Verbindung einfügen",
+    "Inserir na ligação", "接続に挿入", "연결에 삽입", "Вставить в связь"
+  ],
+  "Choose ports": [
+    "选择端口", "選擇連接埠", "Elegir puertos", "Choisir les ports", "Anschlüsse wählen",
+    "Escolher portas", "ポートを選択", "포트 선택", "Выбрать порты"
+  ],
+  "Input: {input} · Output: {output}": [
+    "输入：{input} · 输出：{output}", "輸入：{input} · 輸出：{output}", "Entrada: {input} · Salida: {output}",
+    "Entrée : {input} · Sortie : {output}", "Eingang: {input} · Ausgang: {output}", "Entrada: {input} · Saída: {output}",
+    "入力：{input} · 出力：{output}", "입력: {input} · 출력: {output}", "Вход: {input} · Выход: {output}"
+  ],
+  "Used when this input is disconnected.": [
+    "断开此输入时使用。",
+    "中斷此輸入連線時使用。",
+    "Se usa cuando esta entrada está desconectada.",
+    "Utilisée quand cette entrée est déconnectée.",
+    "Wird verwendet, wenn dieser Eingang nicht verbunden ist.",
+    "Usado quando esta entrada está desconectada.",
+    "この入力が未接続のときに使います。",
+    "이 입력의 연결이 끊어졌을 때 사용합니다.",
+    "Используется, если этот вход отключён."
+  ],
+  "Exact fields: Enter or click away to apply. Escape cancels.": [
+    "精确输入：按 Enter 或点击其他位置应用；按 Escape 取消。",
+    "精確輸入：按 Enter 或點擊別處套用；按 Escape 取消。",
+    "Campos exactos: pulsa Intro o haz clic fuera para aplicar. Esc cancela.",
+    "Champs précis : validez avec Entrée ou en cliquant ailleurs. Échap annule.",
+    "Exakte Eingabe: Mit Eingabe oder Klick außerhalb übernehmen. Esc bricht ab.",
+    "Campos exatos: pressione Enter ou clique fora para aplicar. Esc cancela.",
+    "数値の直接入力：Enter または欄の外をクリックして適用。Esc でキャンセル。",
+    "정확한 입력: Enter를 누르거나 바깥을 클릭해 적용합니다. Esc로 취소합니다.",
+    "Точные поля: Enter или щелчок вне поля применяет значение. Esc отменяет ввод."
+  ],
+  "Shift+Enter inserts a new line.": [
+    "按 Shift+Enter 换行。",
+    "按 Shift+Enter 換行。",
+    "Mayús+Intro inserta una línea nueva.",
+    "Maj+Entrée insère une nouvelle ligne.",
+    "Umschalt+Eingabe fügt eine neue Zeile ein.",
+    "Shift+Enter insere uma nova linha.",
+    "Shift+Enter で改行します。",
+    "Shift+Enter로 줄을 바꿉니다.",
+    "Shift+Enter вставляет новую строку."
+  ],
+  "Driven by {node} · {port}": [
+    "由 {node} · {port} 驱动",
+    "由 {node} · {port} 驅動",
+    "Controlado por {node} · {port}",
+    "Piloté par {node} · {port}",
+    "Gesteuert von {node} · {port}",
+    "Controlado por {node} · {port}",
+    "{node} · {port} から入力",
+    "입력값: {node} · {port}",
+    "Источник значения: {node} · {port}"
+  ],
+  "Jump to source": [
+    "转到源节点",
+    "移至來源節點",
+    "Ir al origen",
+    "Aller à la source",
+    "Zur Quelle springen",
+    "Ir para a origem",
+    "入力元へ移動",
+    "입력 원본으로 이동",
+    "Перейти к источнику"
+  ],
+  "Stored fallback": [
+    "已保存的备用值",
+    "已儲存的備用值",
+    "Valor de reserva guardado",
+    "Valeur de repli enregistrée",
+    "Gespeicherter Ersatzwert",
+    "Valor alternativo salvo",
+    "保存済みの予備値",
+    "저장된 대체 값",
+    "Сохранённое резервное значение"
+  ],
+  "Editing stored fallback": [
+    "正在编辑备用值",
+    "正在編輯備用值",
+    "Editando el valor de reserva",
+    "Modification de la valeur de repli",
+    "Ersatzwert wird bearbeitet",
+    "Editando o valor alternativo",
+    "予備値を編集中",
+    "대체 값 편집 중",
+    "Изменение резервного значения"
+  ],
+  "Edit fallback": [
+    "编辑备用值",
+    "編輯備用值",
+    "Editar valor de reserva",
+    "Modifier la valeur de repli",
+    "Ersatzwert bearbeiten",
+    "Editar valor alternativo",
+    "予備値を編集",
+    "대체 값 편집",
+    "Изменить резервное значение"
+  ],
+  "Allowed: {min} to {max}": [
+    "允许范围：{min} 至 {max}",
+    "允許範圍：{min} 至 {max}",
+    "Permitido: de {min} a {max}",
+    "Autorisé : de {min} à {max}",
+    "Zulässig: {min} bis {max}",
+    "Permitido: de {min} a {max}",
+    "許容範囲：{min}～{max}",
+    "허용 범위: {min}~{max}",
+    "Допустимо: от {min} до {max}"
+  ],
+  "Allowed: {min} or higher": [
+    "允许范围：{min} 或更高",
+    "允許範圍：{min} 或更高",
+    "Permitido: {min} o más",
+    "Autorisé : {min} ou plus",
+    "Zulässig: mindestens {min}",
+    "Permitido: {min} ou mais",
+    "許容範囲：{min} 以上",
+    "허용 범위: {min} 이상",
+    "Допустимо: не меньше {min}"
+  ],
+  "Allowed: {max} or lower": [
+    "允许范围：{max} 或更低",
+    "允許範圍：{max} 或更低",
+    "Permitido: {max} o menos",
+    "Autorisé : {max} ou moins",
+    "Zulässig: höchstens {max}",
+    "Permitido: {max} ou menos",
+    "許容範囲：{max} 以下",
+    "허용 범위: {max} 이하",
+    "Допустимо: не больше {max}"
+  ],
+  "Recommended slider range: {min} to {max}": [
+    "滑块建议范围：{min} 至 {max}",
+    "滑桿建議範圍：{min} 至 {max}",
+    "Rango recomendado del control: de {min} a {max}",
+    "Plage de réglage conseillée : de {min} à {max}",
+    "Empfohlener Reglerbereich: {min} bis {max}",
+    "Intervalo recomendado do controle: de {min} a {max}",
+    "スライダーの推奨範囲：{min}～{max}",
+    "슬라이더 권장 범위: {min}~{max}",
+    "Рекомендуемый диапазон ползунка: от {min} до {max}"
+  ],
+  "Enter a value from {min} to {max}.": [
+    "请输入 {min} 至 {max} 之间的值。",
+    "請輸入 {min} 至 {max} 之間的值。",
+    "Introduce un valor entre {min} y {max}.",
+    "Saisissez une valeur comprise entre {min} et {max}.",
+    "Gib einen Wert von {min} bis {max} ein.",
+    "Insira um valor de {min} a {max}.",
+    "{min}～{max} の値を入力してください。",
+    "{min}~{max} 사이의 값을 입력하세요.",
+    "Введите значение от {min} до {max}."
+  ],
+  "Enter a value of {min} or higher.": [
+    "请输入不小于 {min} 的值。",
+    "請輸入不小於 {min} 的值。",
+    "Introduce un valor de {min} o más.",
+    "Saisissez une valeur supérieure ou égale à {min}.",
+    "Gib einen Wert von mindestens {min} ein.",
+    "Insira um valor igual ou superior a {min}.",
+    "{min} 以上の値を入力してください。",
+    "{min} 이상의 값을 입력하세요.",
+    "Введите значение не меньше {min}."
+  ],
+  "Enter a value of {max} or lower.": [
+    "请输入不大于 {max} 的值。",
+    "請輸入不大於 {max} 的值。",
+    "Introduce un valor de {max} o menos.",
+    "Saisissez une valeur inférieure ou égale à {max}.",
+    "Gib einen Wert von höchstens {max} ein.",
+    "Insira um valor igual ou inferior a {max}.",
+    "{max} 以下の値を入力してください。",
+    "{max} 이하의 값을 입력하세요.",
+    "Введите значение не больше {max}."
+  ],
   "Open an image or add nodes to start weaving": [
     "打开图像或添加节点以开始编织",
     "打開影像或新增節點以開始編織",
@@ -482,6 +745,17 @@
     "最高",
     "최고",
     "Лучшее"
+  ],
+  "On": [
+    "开启",
+    "開啟",
+    "Activado",
+    "Activé",
+    "An",
+    "Ligado",
+    "オン",
+    "켜짐",
+    "Вкл."
   ],
   "Off": [
     "关闭",

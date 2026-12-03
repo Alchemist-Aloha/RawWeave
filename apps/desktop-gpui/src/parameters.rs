@@ -1,4 +1,5 @@
 //! Shared presentation metadata and transactional parameter drafts. Rust nodes own processing.
+use crate::i18n::{Locale, message};
 use rawweave_node_api::{ParameterDescriptor, ParameterType, ParameterValue};
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -205,6 +206,7 @@ pub fn parameter_ux(type_id: &str, parameter: &ParameterDescriptor) -> Parameter
 pub struct ParameterDraft {
     pub descriptor: ParameterDescriptor,
     pub ux: ParameterUX,
+    locale: Locale,
     committed: ParameterValue,
     text: String,
     dirty: bool,
@@ -218,12 +220,28 @@ impl ParameterDraft {
         let mut result = Self {
             descriptor,
             ux,
+            locale: Locale::default(),
             committed,
             text: String::new(),
             dirty: false,
         };
         result.cancel();
         result
+    }
+    pub fn with_locale(mut self, locale: Locale) -> Self {
+        self.locale = locale;
+        self
+    }
+    pub fn set_locale(&mut self, locale: Locale, error: Option<&mut String>) {
+        let range_error = error.filter(|error| {
+            self.numeric() && self.allowed_bounds(true).as_ref() == Some(&**error)
+        });
+        self.locale = locale;
+        if let Some(error) = range_error
+            && let Some(localized) = self.allowed_bounds(true)
+        {
+            *error = localized;
+        }
     }
     pub fn numeric(&self) -> bool {
         matches!(
@@ -250,13 +268,16 @@ impl ParameterDraft {
             _ => None,
         }
     }
-    pub fn cancel(&mut self) {
-        self.text = match &self.committed {
+    pub fn committed_text(&self) -> String {
+        match &self.committed {
             ParameterValue::Float(v) => {
                 format!("{:.*}", self.ux.precision, f64::from(*v) * self.ux.factor)
             }
             _ => literal(&self.committed),
-        };
+        }
+    }
+    pub fn cancel(&mut self) {
+        self.text = self.committed_text();
         self.dirty = false;
     }
     pub fn set_committed(&mut self, value: ParameterValue) {
@@ -276,6 +297,66 @@ impl ParameterDraft {
                     ParameterValue::Integer(v) => (v as f64) < min || (v as f64) > max,
                     _ => false,
                 })
+    }
+    fn bound_with_unit(&self, number: String) -> String {
+        match self.ux.unit.as_deref() {
+            Some(unit @ ("%" | "°")) => format!("{number}{unit}"),
+            Some(unit) => format!("{number} {unit}"),
+            None => number,
+        }
+    }
+    /// Canonical descriptor limits, distinct from author-suggested slider limits.
+    pub fn allowed_bounds(&self, validation: bool) -> Option<String> {
+        if !self.numeric() {
+            return None;
+        }
+        let bound = |value: f32| {
+            self.bound_with_unit(round_trip_display(value, self.ux.factor, self.ux.precision))
+        };
+        let min = self.descriptor.min.filter(|v| v.is_finite()).map(bound);
+        let max = self.descriptor.max.filter(|v| v.is_finite()).map(bound);
+        Some(match (min.as_deref(), max.as_deref()) {
+            (Some(min), Some(max)) => message(
+                self.locale,
+                if validation {
+                    "Enter a value from {min} to {max}."
+                } else {
+                    "Allowed: {min} to {max}"
+                },
+                &[("min", min), ("max", max)],
+            ),
+            (Some(min), None) => message(
+                self.locale,
+                if validation {
+                    "Enter a value of {min} or higher."
+                } else {
+                    "Allowed: {min} or higher"
+                },
+                &[("min", min)],
+            ),
+            (None, Some(max)) => message(
+                self.locale,
+                if validation {
+                    "Enter a value of {max} or lower."
+                } else {
+                    "Allowed: {max} or lower"
+                },
+                &[("max", max)],
+            ),
+            (None, None) => return None,
+        })
+    }
+    pub fn recommended_bounds(&self) -> Option<String> {
+        if !self.numeric() || !self.ux.recommended_range {
+            return None;
+        }
+        let (min, max) = self.ux.range()?;
+        let shown = |value: f64| self.bound_with_unit((value * self.ux.factor).to_string());
+        Some(message(
+            self.locale,
+            "Recommended slider range: {min} to {max}",
+            &[("min", &shown(min)), ("max", &shown(max))],
+        ))
     }
     pub fn parsed(&self) -> Result<ParameterValue, String> {
         let invalid = || format!("Enter a valid {}", self.ux.name);
@@ -322,10 +403,7 @@ impl ParameterDraft {
                     .max
                     .is_some_and(|max| number > f64::from(max)))
         {
-            return Err(format!(
-                "{} is outside the node's allowed bounds",
-                self.ux.name
-            ));
+            return Err(self.allowed_bounds(true).unwrap_or_else(invalid));
         }
         Ok(value)
     }
@@ -919,6 +997,33 @@ mod tests {
         draft.cancel();
         assert_eq!(draft.take_commit().unwrap(), None);
         assert_eq!(draft.committed(), &ParameterValue::Float(9.0));
+    }
+
+    #[test]
+    fn bounds_feedback_uses_display_units_and_keeps_slider_recommendations_separate() {
+        let descriptor =
+            ParameterDescriptor::float("strength", "Strength", 0.5, Some(0.0), Some(1.0));
+        let mut ux = parameter_ux("raw.highlight-reconstruction", &descriptor);
+        ux.min = Some(0.2);
+        ux.max = Some(0.8);
+        ux.recommended_range = true;
+        let mut draft = ParameterDraft::new(descriptor, ux, ParameterValue::Float(0.5));
+        assert_eq!(draft.allowed_bounds(false).as_deref(), Some("Allowed: 0% to 100%"));
+        assert_eq!(
+            draft.recommended_bounds().as_deref(),
+            Some("Recommended slider range: 20% to 80%")
+        );
+        draft.set_text("90".into());
+        assert_eq!(draft.take_commit(), Ok(Some(ParameterValue::Float(0.9))));
+        draft.set_text("101".into());
+        assert_eq!(draft.take_commit(), Err("Enter a value from 0% to 100%.".into()));
+        assert_eq!(draft.committed_text(), "90");
+        draft.descriptor.min = None;
+        assert_eq!(draft.take_commit(), Err("Enter a value of 100% or lower.".into()));
+        draft.descriptor.min = Some(0.0);
+        draft.descriptor.max = None;
+        draft.set_text("-1".into());
+        assert_eq!(draft.take_commit(), Err("Enter a value of 0% or higher.".into()));
     }
 
     #[test]

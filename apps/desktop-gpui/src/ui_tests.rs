@@ -292,6 +292,8 @@ fn connections_can_be_clicked_disconnected_and_undone_from_search_focus(cx: &mut
     cx.update_window(handle, |_, window, cx| {
         editor.update(cx, |editor, cx| {
             editor.session.editor.reset_ordinary_image_graph().unwrap();
+            editor.layout.insert("input".into(), (40.0, 40.0));
+            editor.layout.insert("output".into(), (520.0, 40.0));
             editor.pending_canvas_fit = false;
             editor.rebuild_flow(cx);
         });
@@ -331,7 +333,7 @@ fn connections_can_be_clicked_disconnected_and_undone_from_search_focus(cx: &mut
         );
         let bounds = window.find("workflow-canvas").bounds();
         let offset = gpui_kit::point(
-            px((a.0 + b.0) / 2.0) - bounds.origin.x,
+            px((a.0 + b.0) / 2.0 - 16.0) - bounds.origin.x,
             px((a.1 + b.1) / 2.0) - bounds.origin.y,
         );
         window.click_at("workflow-canvas", offset, cx);
@@ -350,6 +352,81 @@ fn connections_can_be_clicked_disconnected_and_undone_from_search_focus(cx: &mut
         window.click("disconnect-selection", cx);
         assert!(editor.read(cx).session.editor.graph().edges().is_empty());
         assert_eq!(editor.read(cx).session.editor.graph().nodes().len(), 2);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hovering_a_wire_reveals_a_midpoint_button_that_disconnects_only_that_wire(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            let core = &mut editor.session.editor;
+            core.reset_ordinary_image_graph().unwrap();
+            core.add_node("invert", "core.invert").unwrap();
+            core.disconnect("input", "image", "output", "image").unwrap();
+            core.connect("input", "image", "invert", "image").unwrap();
+            core.connect("invert", "image", "output", "image").unwrap();
+            editor.layout.extend([
+                ("input".into(), (32.0, 80.0)),
+                ("invert".into(), (512.0, 80.0)),
+                ("output".into(), (992.0, 180.0)),
+            ]);
+            editor.pending_canvas_fit = false;
+            editor.flow_state.update(cx, |state, _| state.viewport.zoom = 0.5);
+            editor.rebuild_flow(cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let view = editor.read(cx);
+        let before = view.document().unwrap();
+        let state = view.flow_state.read(cx);
+        let [first, second] = state.edges.as_slice() else {
+            panic!("expected two wires");
+        };
+        let center = |edge| {
+            let (x, y) = gpui_flow::edges::compute_edge_label_position(state, edge).unwrap();
+            gpui_kit::point(px(x), px(y))
+        };
+        let (first, second) = (center(first), center(second));
+        let move_mouse = |window: &mut gpui_kit::Window, position, cx: &mut gpui_kit::App| {
+            window.dispatch_event(
+                gpui_kit::MouseMoveEvent {
+                    position,
+                    modifiers: Default::default(),
+                    pressed_button: None,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        };
+        assert!(window.try_find("delete-hovered-wire").is_none());
+        move_mouse(window, first - gpui_kit::point(px(24.0), px(0.0)), cx);
+        let button = window.find("delete-hovered-wire").bounds();
+        assert!((button.center().x - first.x).abs() <= px(1.0));
+        assert!((button.center().y - first.y).abs() <= px(1.0));
+        move_mouse(window, first + gpui_kit::point(px(0.0), px(8.0)), cx);
+        assert!(window.find("delete-hovered-wire").visible());
+        let canvas = window.find("workflow-canvas").bounds();
+        move_mouse(window, gpui_kit::point(canvas.left() - px(2.0), first.y), cx);
+        assert!(window.try_find("delete-hovered-wire").is_none());
+
+        // Select one wire normally, then delete the other using its own button.
+        canvas_button(window, cx, first, Default::default(), true);
+        canvas_button(window, cx, first, Default::default(), false);
+        move_mouse(window, second, cx);
+        assert_eq!(editor.read(cx).document().unwrap(), before);
+        assert!(editor.read(cx).undo.is_empty());
+        window.click("delete-hovered-wire", cx);
+        let view = editor.read(cx);
+        assert_eq!(view.session.editor.graph().nodes().len(), 3);
+        assert_eq!(view.session.editor.graph().edges().len(), 1);
+        assert_eq!(view.session.editor.graph().edges()[0].to_node.as_str(), "invert");
+        assert!(view.flow_state.read(cx).edges[0].selected);
+        assert_eq!(view.undo.len(), 1);
+        window.press("ctrl-z", cx);
+        assert_eq!(editor.read(cx).document().unwrap(), before);
     })
     .unwrap();
 }
@@ -449,6 +526,82 @@ fn port_drags_commit_immediately_in_both_directions_and_replace_input(cx: &mut T
             "node-0"
         );
         assert_eq!(editor.read(cx).undo.len(), history - 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn overview_fits_distant_nodes_and_focus_restores_editable_controls(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.add_library_node("core.constant-float", Some((-12000.0, 20.0)), window, cx);
+            editor.add_library_node("core.constant-float", Some((12000.0, 20.0)), window, cx);
+        });
+        window.render_frame(cx);
+        let before = editor.read(cx).document().unwrap();
+        let history = editor.read(cx).undo.len();
+        window.click("fit-workflow", cx);
+        window.render_frame(cx);
+        let view = editor.read(cx);
+        let flow = view.flow_state.read(cx);
+        assert!(flow.viewport.zoom < 0.05, "large fit must exceed the manual zoom range");
+        let canvas = window.find("workflow-canvas").bounds().size;
+        for node in &flow.nodes {
+            let (x, y) = flow.viewport.flow_to_screen(node.position);
+            assert!(
+                x >= -0.01 && x + 334.0 * flow.viewport.zoom <= canvas.width.as_f32() + 0.01,
+                "{} has x={x}, viewport={:?}, canvas={canvas:?}",
+                node.id, flow.viewport
+            );
+            assert!(
+                y >= -0.01 && y + 112.0 * flow.viewport.zoom <= canvas.height.as_f32() + 0.01,
+                "{} has y={y}, viewport={:?}, canvas={canvas:?}",
+                node.id, flow.viewport
+            );
+        }
+        assert!(window.try_find("inline-node-controls").is_none());
+
+        editor.update(cx, |editor, cx| editor.jump_to_node("node-1", window, cx));
+        window.render_frame(cx);
+        assert!(window.find("inline-node-controls").visible());
+        assert_eq!(editor.read(cx).document().unwrap(), before);
+        assert_eq!(editor.read(cx).undo.len(), history);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn geometry_only_node_controls_fold_without_moving_the_node_or_its_ports(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.add_library_node("core.output", Some((20.0, 20.0)), window, cx);
+        });
+        window.render_frame(cx);
+        let before = editor.read(cx).document().unwrap();
+        let history = editor.read(cx).undo.len();
+        let port = |cx: &gpui_kit::App| {
+            editor.read(cx).flow_state.read(cx).find_handle_center(
+                &"node-0".into(),
+                &Some("image".into()),
+                gpui_flow::HandlePosition::Left,
+            )
+        };
+        let anchor = port(cx).unwrap();
+        let controls = window.find("inline-node-controls").bounds();
+        let collapse = window.find("collapse-node-controls").bounds();
+        assert!(collapse.bottom() <= controls.top());
+        window.click("collapse-node-controls", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inline-node-controls").is_none());
+        assert_eq!(port(cx), Some(anchor));
+        window.click("open-node-controls", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("inline-node-controls").is_some());
+        assert_eq!(port(cx), Some(anchor));
+        assert_eq!(editor.read(cx).document().unwrap(), before);
+        assert_eq!(editor.read(cx).undo.len(), history);
     })
     .unwrap();
 }
@@ -654,21 +807,23 @@ fn outgoing_edges_anchor_to_the_source_output_not_the_nodes_own_input(cx: &mut T
             "edge must start at the right border: {x} vs {}",
             left + width
         );
-        let labels: Vec<_> = state
-            .get_node(&edge.source)
-            .unwrap()
+        let image_input = node
             .handles
             .iter()
-            .filter_map(|handle| handle.label.as_deref())
-            .collect();
-        assert!(
-            labels.contains(&"Image out · Image"),
-            "socket labels must state direction and data type: {labels:?}"
-        );
-        assert!(
-            labels.contains(&"Image in · Image"),
-            "an input and an output sharing a port name must still be distinguishable: {labels:?}"
-        );
+            .find(|handle| {
+                handle.handle_type == gpui_flow::HandleType::Target
+                    && handle.id.as_deref() == Some("image")
+            })
+            .unwrap();
+        assert_eq!(image_input.position, gpui_flow::HandlePosition::Left);
+        let scene_input = node
+            .handles
+            .iter()
+            .find(|handle| handle.id.as_deref() == Some("scene"))
+            .unwrap();
+        assert_eq!(image_input.label.as_deref(), Some("Image"));
+        assert_eq!(scene_input.label.as_deref(), Some("Scene Linear RGB"));
+        assert_ne!(image_input.color, scene_input.color);
         assert_eq!(
             state.handle_position(
                 &edge.target,
@@ -1004,6 +1159,35 @@ fn the_mode_switcher_replaces_the_workbench_with_the_browse_and_batch_surfaces(
 }
 
 #[gpui_kit::test]
+fn browse_thumbnails_wait_until_the_contact_sheet_is_visible(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let frame = dir.path().join("sample.nef");
+    std::fs::write(&frame, b"not a real raw").unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.list_folder(dir.path().to_path_buf(), None, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        let view = editor.read(cx);
+        assert_eq!(view.browse_entries.len(), 1);
+        assert!(view.browse_missing_thumbnails.is_empty());
+        editor.update(cx, |editor, cx| {
+            editor.set_mode(super::WorkspaceMode::Browse, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        assert!(editor.read(cx).browse_missing_thumbnails.contains(&frame));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn browsing_lists_only_supported_images_and_a_bad_frame_is_reported(cx: &mut TestAppContext) {
     let (handle, editor) = editor_window(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -1183,6 +1367,319 @@ fn a_preflight_refusal_leaves_the_queue_editable_and_rerunnable(cx: &mut TestApp
         window.click("batch-clear", cx);
         window.render_frame(cx);
         assert!(editor.read(cx).batch_items.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn driven_parameter_edits_only_the_fallback_after_explicit_activation(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    let history = cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.add_library_node("core.constant-float", Some((350.0, 20.0)), window, cx);
+            editor.add_library_node("core.exposure", Some((20.0, 20.0)), window, cx);
+            let graph = &mut editor.session.editor;
+            graph.expose_parameter("node-1", "exposure").unwrap();
+            graph.connect("node-0", "value", "node-1", "exposure").unwrap();
+            graph.set_node_parameter("node-1", "exposure", super::ParameterValue::Float(1.5))
+                .unwrap();
+            editor.rebuild_fields(window, cx);
+            editor.rebuild_flow(cx);
+            editor.flow_state.update(cx, |state, _| {
+                state.viewport = gpui_flow::Viewport::default();
+            });
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let initial = editor.read(cx).document().unwrap();
+        let history = editor.read(cx).undo.len();
+        assert!(window.try_find(("parameter-editor", 0usize)).is_none());
+        assert!(window.try_find(("reset", 0usize)).is_none());
+        assert!(window.find(("stored-fallback", 0usize)).visible());
+        window.click(("edit-fallback", 0usize), cx);
+        window.render_frame(cx);
+
+        assert!(window.find(("parameter-editor", 0usize)).visible());
+        assert!(window.try_find(("stored-fallback", 0usize)).is_none());
+        assert_eq!(editor.read(cx).document().unwrap(), initial);
+        assert_eq!(editor.read(cx).undo.len(), history);
+
+        let focus = editor.read(cx).fields[0].state.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.press("ctrl-a", cx);
+        window.input("2.25", cx);
+        history
+    }).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+    }).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(editor.read(cx).undo.len(), history + 1);
+        assert_eq!(
+            editor.read(cx).fields[0].draft.committed(),
+            &super::ParameterValue::Float(2.25)
+        );
+        let graph = editor.read(cx).session.editor.graph();
+        let [connection] = graph.edges() else {
+            panic!("editing the fallback must preserve the connection");
+        };
+        assert_eq!(connection.from_node.as_str(), "node-0");
+        assert_eq!(connection.to_node.as_str(), "node-1");
+        assert_eq!(connection.to_port, "exposure");
+
+        let edited = editor.read(cx).document().unwrap();
+        window.render_frame(cx);
+        window.click(("jump-to-driver", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(editor.read(cx).selected.as_deref(), Some("node-0"));
+        assert_eq!(editor.read(cx).document().unwrap(), edited);
+        assert_eq!(editor.read(cx).undo.len(), history + 1);
+    })
+    .unwrap();
+}
+
+fn canvas_button(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    position: Point<gpui_kit::Pixels>,
+    modifiers: gpui_kit::Modifiers,
+    down: bool,
+) {
+    let button = gpui_kit::MouseButton::Left;
+    let event = if down {
+        gpui_kit::MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input()
+    } else {
+        gpui_kit::MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+        }
+        .to_platform_input()
+    };
+    window.dispatch_event(event, cx);
+}
+
+#[gpui_kit::test]
+fn canvas_click_and_additive_marquee_keep_the_intended_delete_target(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.session.editor.reset_ordinary_image_graph().unwrap();
+            editor
+                .session
+                .editor
+                .add_node("constant", "core.constant-float")
+                .unwrap();
+            editor.layout.insert("input".into(), (30.0, 40.0));
+            editor.layout.insert("output".into(), (465.0, 40.0));
+            editor.layout.insert("constant".into(), (30.0, 300.0));
+            editor.pending_canvas_fit = false;
+            editor.flow_state.update(cx, |state, _| state.viewport.zoom = 0.5);
+            editor.rebuild_flow(cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let (origin, input, constant, wire) = cx
+        .update_window(handle, |_, window, cx| {
+            let canvas = window.find("workflow-canvas").bounds();
+            let input = window.find("node-content-input").bounds();
+            let constant = window.find("node-content-constant").bounds();
+            let state = editor.read(cx).flow_state.read(cx);
+            let edge = &state.edges[0];
+            let (from_x, from_y) = state
+                .find_handle_center(&edge.source, &edge.source_handle, gpui_flow::HandlePosition::Right)
+                .unwrap();
+            let (to_x, to_y) = state
+                .find_handle_center(&edge.target, &edge.target_handle, gpui_flow::HandlePosition::Left)
+                .unwrap();
+            (
+                canvas.origin,
+                gpui_kit::point(input.left() + px(40.0), input.top() + px(8.0)),
+                constant.origin,
+                gpui_kit::point(px((from_x + to_x) / 2.0), px((from_y + to_y) / 2.0)),
+            )
+        })
+        .unwrap();
+    let additive = gpui_kit::Modifiers { control: true, ..Default::default() };
+    cx.update_window(handle, |_, window, cx| {
+        canvas_button(window, cx, wire, Default::default(), true);
+        canvas_button(window, cx, wire, Default::default(), false);
+        window.render_frame(cx);
+        assert_eq!(window.find("workflow-canvas").bounds().origin, origin);
+        canvas_button(window, cx, input, additive, true);
+        canvas_button(window, cx, input, additive, false);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = editor.read(cx).flow_state.read(cx);
+        assert!(state.get_node_by_id("input").unwrap().selected);
+        assert!(state.edges[0].selected);
+        let marquee = gpui_kit::Modifiers { shift: true, ..additive };
+        canvas_button(window, cx, constant - gpui_kit::point(px(12.0), px(14.0)), marquee, true);
+        canvas_button(window, cx, constant + gpui_kit::point(px(40.0), px(20.0)), marquee, false);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = editor.read(cx).flow_state.read(cx);
+        assert!(state.get_node_by_id("input").unwrap().selected);
+        assert!(state.get_node_by_id("constant").unwrap().selected);
+        assert!(state.edges[0].selected);
+        let point = constant + gpui_kit::point(px(40.0), px(8.0));
+        canvas_button(window, cx, point, Default::default(), true);
+        canvas_button(window, cx, point, Default::default(), false);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = editor.read(cx).flow_state.read(cx);
+        assert!(!state.get_node_by_id("input").unwrap().selected);
+        assert!(state.get_node_by_id("constant").unwrap().selected);
+        assert!(!state.edges[0].selected);
+        assert_eq!(window.find("workflow-canvas").bounds().origin, origin);
+        window.press("delete", cx);
+        let graph = editor.read(cx).session.editor.graph();
+        assert!(graph.node(&"constant".into()).is_none());
+        assert_eq!(graph.edges().len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn canvas_move_commits_once_on_outside_release_and_undo_mid_drag(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    let (before, start, outside) = cx
+        .update_window(handle, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor
+                    .session
+                    .editor
+                    .add_node("move-me", "core.constant-float")
+                    .unwrap();
+                editor.layout.insert("move-me".into(), (80.0, 80.0));
+                editor.pending_canvas_fit = false;
+                editor.flow_state.update(cx, |state, _| state.viewport.zoom = 0.5);
+                editor.rebuild_flow(cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bounds = window.find("node-content-move-me").bounds();
+            let canvas = window.find("workflow-canvas").bounds();
+            (
+                editor.read(cx).document().unwrap(),
+                gpui_kit::point(bounds.left() + px(40.0), bounds.top() + px(8.0)),
+                gpui_kit::point(canvas.right() + px(20.0), bounds.top() + px(8.0)),
+            )
+        })
+        .unwrap();
+    for undo_mid_drag in [false, true] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            canvas_button(window, cx, start, Default::default(), true);
+        })
+        .unwrap();
+        for delta in [12.0, 31.0] {
+            cx.update_window(handle, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::MouseMoveEvent {
+                        position: start + gpui_kit::point(px(delta), px(0.0)),
+                        modifiers: Default::default(),
+                        pressed_button: Some(gpui_kit::MouseButton::Left),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                let editor = editor.read(cx);
+                assert_eq!(editor.document().unwrap(), before);
+                assert!(editor.undo.is_empty());
+                assert_eq!(
+                    editor.flow_state.read(cx).get_node_by_id("move-me").unwrap().position.x,
+                    80.0 + delta * 2.0
+                );
+            })
+            .unwrap();
+        }
+        cx.update_window(handle, |_, window, cx| {
+            if undo_mid_drag {
+                window.press("ctrl-z", cx);
+            }
+            canvas_button(window, cx, outside, Default::default(), false);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            let this = editor.read(cx);
+            assert!(this.flow_state.read(cx).drag_state.is_none());
+            if undo_mid_drag {
+                assert!(this.undo.is_empty());
+                assert_eq!(this.redo.len(), 1);
+                assert_eq!(this.document().unwrap(), before);
+            } else {
+                assert_eq!(this.undo.as_slice(), std::slice::from_ref(&before));
+                let moved = this.document().unwrap();
+                assert_ne!(moved, before);
+                assert!(
+                    (this.layout["move-me"].0 - (80.0 + (outside.x - start.x).as_f32() * 2.0))
+                        .abs()
+                        < 0.01,
+                    "release must use the final pointer, not the last in-canvas move"
+                );
+                editor.update(cx, |editor, cx| editor.history(false, window, cx));
+                assert_eq!(editor.read(cx).document().unwrap(), before);
+            }
+            editor.update(cx, |editor, cx| {
+                assert!(!editor.flow_state.update(cx, |state, _| state.undo()));
+            });
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn fit_contains_a_wide_workflow_inside_the_measured_plane(cx: &mut TestAppContext) {
+    let (handle, editor) = editor_window(cx);
+    cx.update_window(handle, |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            for (id, x) in [("far-left", -1e6), ("far-right", 1e6)] {
+                editor.session.editor.add_node(id, "core.constant-float").unwrap();
+                editor.layout.insert(id.into(), (x, 40.0));
+            }
+            editor.pending_canvas_fit = false;
+            editor.rebuild_flow(cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("node-content-far-left").is_none());
+        assert!(window.try_find("node-content-far-right").is_none());
+        window.click("fit-workflow", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let this = editor.read(cx);
+        let state = this.flow_state.read(cx);
+        let canvas = window.find("workflow-canvas").bounds();
+        assert_eq!(state.canvas_bounds(), Some(canvas));
+        assert!(state.viewport.zoom < 0.05);
+        for node in &state.nodes {
+            let (x, y) = state.viewport.flow_to_screen(node.position);
+            let width = node.measured_width.unwrap().as_f32() * state.viewport.zoom;
+            let height = node.measured_height.unwrap().as_f32() * state.viewport.zoom;
+            assert!(x >= 31.0 && x + width <= canvas.size.width.as_f32() - 31.0);
+            assert!(y >= 31.0 && y + height <= canvas.size.height.as_f32() - 31.0);
+        }
+        assert!(this.undo.is_empty());
     })
     .unwrap();
 }

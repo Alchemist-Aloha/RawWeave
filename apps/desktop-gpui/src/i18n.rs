@@ -135,10 +135,12 @@ mod tests {
     fn static_ui_translation_keys_are_present() {
         for source in [
             include_str!("main.rs"),
+            include_str!("native_graph_actions.rs"),
             include_str!("native_nodes.rs"),
             include_str!("native_scopes.rs"),
             include_str!("native_viewer.rs"),
             include_str!("geometry.rs"),
+            include_str!("parameters.rs"),
         ] {
             for (offset, _) in source
                 .match_indices("tr(")

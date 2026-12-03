@@ -528,3 +528,68 @@ Files: `apps/desktop-gpui/src/parameters.rs`, `native_nodes.rs`, `main.rs`, `ui_
 `assets/i18n/shell.json`.
 Remaining concern: not verified in a running window; double-clicking empty space adds
 and then deletes a point (net no change, two undo entries); there is no hover highlight.
+
+## Native workflow: node actions, parameter editing, and graph polish
+
+The baseline native capture showed uneven grid lines, redundant port captions
+(`Image out · Image`), and neutral sockets next to typed wires. The selected
+frame's Collapse control was inside the scrolling parameter list; nodes with an
+input thumbnail but no parameters had no way to collapse the thumbnail.
+
+The native bench now uses a quiet 24-world-pixel lattice that coarsens at low
+zoom, 3 px frame corners, ruled headers, a fixed-width selection line, and a
+perforation strip below the controls. Sockets match the wire palette, new wires
+take their source color immediately, and amber marks only the snapped socket in
+either drag direction. Input/output position conveys direction; captions keep
+distinct names and nonredundant type text in separate columns. Edit/Collapse and
+Focus node share a non-scrolling action row, including geometry-only nodes.
+Thumbs, port hit areas, graph evaluation, and persistence formats are unchanged.
+
+### Usability findings
+
+| Priority | Evidence | Recommended change |
+| --- | --- | --- |
+| P1 | Clicking a node clears other node selections, but not the previously selected edges. The shell's `delete_selection` removes both. (`gpui-flow/graph.rs`, node mouse-down; `main.rs`, `delete_selection`.) | An unmodified click replaces the whole selection; explicit additive gestures keep a mixed selection. Make the current delete target visible and offer node actions in a contextual menu. |
+| P1 | A graph-driven parameter shows “Driven by” below still-editable controls. Committing edits changes the authored fallback, not the value feeding evaluation. (`native_nodes.rs`, `parameter_controls`.) | Put the driver beside the label with a jump-to-source action. Distinguish the inactive fallback from the active input and make editing the fallback deliberate. |
+| P1 | Ports start wiring through mouse-down handlers, with no equivalent keyboard path. (`gpui-flow/graph.rs`, `render_handles`.) | Provide focusable port actions and a keyboard-selectable compatible destination list, using the same replace/validate transaction. |
+| P2 | Ordinary exact fields commit on Enter/blur and cancel on Escape, but unlike multiline fields they do not tell the photographer. Bounds errors do not include their permitted interval. (`native_nodes.rs`, `parameter_controls`; `parameters.rs`, `ParameterDraft::parsed`.) | Add one shared editing hint and show allowed bounds in the field's display units. Separate hard bounds from the slider's recommended range; retain transaction semantics. |
+| P2 | Compatible library filtering only filters entries; activation inserts an unconnected node at an automatically chosen position. (`main.rs`, `library_nodes` and `add_library_node`.) | Preserve ordinary insertion and offer explicit “Connect after” / “Insert on wire” actions with a port picker when ambiguous and one Undo step. |
+| P2 | Whole Workflow Fit has a 25% floor; sufficiently wide workflows cannot fit even ignoring padding. (`gpui-flow/store.rs`, `fit_view`.) | Permit a wider overview range without forcing parameter controls to remain usable there; keep Focus node as the return to working scale. |
+
+Keep the current local drafts, Enter/blur and release commits, typed ports, and
+one Undo entry per applied gesture. The native window was inspected on Linux
+with the licensed portrait; focused headless coverage exercises wiring in both
+directions, anchors, fit/zoom layout, curve/crop gestures, and folding controls
+without moving a port or touching document history. The performance findings
+and proposed measurement boundaries are in `LARGE_IMAGE_PERFORMANCE.md`.
+
+### Audit fixes
+
+- An ordinary node/wire click replaces the whole selection; additive clicks and
+  marquee gestures preserve mixed selection. The footer shows the target and
+  offers named delete/disconnect actions. Overlay controls no longer leak a
+  mouse press through to the canvas beneath them.
+- **Choose node → Ports** works without a preceding mouse selection. Pointer
+  and keyboard wiring share the same atomic Rust transaction. **Connect after**
+  and **Insert on wire** preserve ordinary Add, name ambiguous port pairings,
+  and undo in one step. Stale menu actions and rejected replacements leave the
+  document unchanged.
+- Driven parameters show their source at the label and support source
+  navigation. The read-only stored fallback becomes editable only on request;
+  it does not replace the live driver. Exact-field hints and bounds use the
+  display units without conflating allowed values and slider recommendations.
+- Fit uses the embedded canvas and can go below 5% for large workflows.
+  Inline controls stay out of the overview; Focus node restores editing scale.
+
+Focused headless regressions cover keyboard wiring from no selection, mixed
+selection and named deletion, rejected and stale actions, one-step wiring
+history, driven fallback editing, wide Fit and focus, and viewport gestures
+that do not change history. The native Linux app was built and launched with the
+licensed portrait. Native portals and other operating systems were not tested.
+
+### Disconnect a wire directly
+
+Hovering a wire now reveals a fixed-size trash button at its rendered midpoint.
+The button stays visible as the pointer moves onto it. It disconnects only the
+hovered wire through the existing graph transaction, leaving other selections
+and both nodes intact. The selection menu and keyboard Delete still work.

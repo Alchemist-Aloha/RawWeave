@@ -2,6 +2,7 @@
 use crate::PreviewFrame;
 use rawweave_image::{Dimensions, Region};
 use rawweave_node_api::Value;
+use rawweave_rendering::CancellationToken;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MaskDisplay {
@@ -56,6 +57,16 @@ fn union(regions: impl IntoIterator<Item = Region>) -> Result<Option<Region>, St
 }
 
 pub fn spatial_frame(value: &Value, mip: u8, display: MaskDisplay) -> Result<PreviewFrame, String> {
+    spatial_frame_with_cancellation(value, mip, display, None)
+}
+
+pub(crate) fn spatial_frame_with_cancellation(
+    value: &Value,
+    mip: u8,
+    display: MaskDisplay,
+    cancellation: Option<&CancellationToken>,
+) -> Result<PreviewFrame, String> {
+    crate::check_preview_cancelled(cancellation)?;
     if mip > 6 {
         return Err("Invalid spatial preview mip".into());
     }
@@ -83,13 +94,15 @@ pub fn spatial_frame(value: &Value, mip: u8, display: MaskDisplay) -> Result<Pre
     let scale = 1_u32 << mip;
     let dimensions = Dimensions::new(bounds.width.div_ceil(scale), bounds.height.div_ceil(scale));
     let depth_range = if let Value::DepthMap(map) = value {
-        map.values()
-            .iter()
-            .copied()
-            .fold(None, |range: Option<(f64, f64)>, v| {
-                let v = f64::from(v);
-                Some(range.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))))
-            })
+        let mut range: Option<(f64, f64)> = None;
+        for chunk in map.values().chunks(4096) {
+            crate::check_preview_cancelled(cancellation)?;
+            for &value in chunk {
+                let value = f64::from(value);
+                range = Some(range.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))));
+            }
+        }
+        range
     } else {
         None
     };
@@ -152,7 +165,7 @@ pub fn spatial_frame(value: &Value, mip: u8, display: MaskDisplay) -> Result<Pre
             }
         })
     });
-    PreviewFrame::from_pixels(dimensions, bounds.dimensions(), pixels)
+    PreviewFrame::from_pixels_with_cancellation(dimensions, bounds.dimensions(), pixels, cancellation)
 }
 
 #[cfg(test)]

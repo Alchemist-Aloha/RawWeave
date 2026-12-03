@@ -1,4 +1,5 @@
 extern crate gpui_kit as gpui;
+mod native_graph_actions;
 mod native_nodes;
 mod native_scopes;
 mod native_theme;
@@ -6,6 +7,7 @@ mod native_viewer;
 #[cfg(all(test, feature = "ui-tests"))]
 mod ui_tests;
 use gpui_flow::{FlowEdge, FlowGraph, FlowNode, FlowState, HandleDef, HandlePosition};
+use gpui_flow::graph::FlowEdit;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
@@ -36,13 +38,11 @@ use rawweave_gpui::parameters::{
     parameter_ux, remove_curve_point,
 };
 use rawweave_gpui::workspace::{Workspace, WorkspaceMode, preferences_path};
-use rawweave_gpui::{
-    MoveHistory, Session, Shortcut, Source, bounded_read, save_workflow_atomic, shortcut,
-};
+use rawweave_gpui::{Session, Shortcut, Source, bounded_read, save_workflow_atomic, shortcut};
 use rawweave_image::Dimensions;
 use rawweave_node_api::{ParameterType, ParameterValue};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -103,8 +103,13 @@ struct Editor {
     flow_state: Entity<FlowState>,
     flow: Entity<FlowGraph>,
     _flow_subscription: Subscription,
+    _flow_edit_subscription: Subscription,
+    flow_viewport: gpui_flow::Viewport,
+    flow_selection_revision: u64,
+    flow_position_revision: u64,
     fields: Vec<Field>,
     field_subscriptions: Vec<Subscription>,
+    fallback_fields: BTreeSet<usize>,
     selected: Option<String>,
     export_busy: bool,
     export_status: String,
@@ -125,9 +130,9 @@ struct Editor {
     gpu_label: String,
     undo: Vec<String>,
     redo: Vec<String>,
-    move_history: MoveHistory,
     layout: BTreeMap<String, (f32, f32)>,
     focus: FocusHandle,
+    graph_ports_focus: FocusHandle,
     workspace: Workspace,
     preferences_file: Option<PathBuf>,
     workspace_epoch: u64,
@@ -146,6 +151,7 @@ struct Editor {
     browse_thumbnails: BTreeMap<PathBuf, (Arc<RenderImage>, Dimensions)>,
     browse_missing_thumbnails: BTreeSet<PathBuf>,
     browse_generation: u64,
+    browse_loading_thumbnails: bool,
     batch_counter: u64,
     batch_items: Vec<rawweave_batch::BatchItem>,
     batch_settings: BatchSettings,
@@ -169,13 +175,24 @@ impl Editor {
             .unwrap_or_default();
         let locale = workspace.locale;
         let status = tr(locale, "Open an image or add nodes to start weaving").into();
-        let flow_state = cx.new(|_| FlowState::new(vec![], vec![]));
+        let flow_state = cx.new(|_| {
+            let mut state = FlowState::new(vec![], vec![]);
+            state.min_zoom = 0.05;
+            state
+        });
         let flow_state_for_minimap = flow_state.clone();
         let renderer_state = flow_state.clone();
         let owner = cx.entity().downgrade();
         let renderer_owner = owner.clone();
+        let wire_owner = owner.clone();
         let flow = cx.new(|cx| {
             FlowGraph::new(flow_state.clone(), cx)
+                .external_edits()
+                .wire_action(move |edge, cx| {
+                    wire_owner
+                        .update(cx, |editor, cx| editor.wire_delete_button(edge, cx))
+                        .unwrap_or_else(|_| div().into_any_element())
+                })
                 .default_renderer(move |node, window, cx| {
                     let zoom = renderer_state.read(cx).viewport.zoom;
                     renderer_owner
@@ -191,6 +208,7 @@ impl Editor {
                 .grid_gap(24.0)
                 .node_bg_color(native_theme::BENCH_RAISE)
                 .node_border_color(native_theme::BENCH_LINE_STRONG)
+                .node_corner_radius(native_theme::RADIUS.as_f32())
                 // Selection is wax white; amber is the mark you are about to
                 // drop onto; a wire is coloured by the data it carries.
                 .selection_color(native_theme::WAX_WHITE)
@@ -203,6 +221,28 @@ impl Editor {
         let subscription = cx.observe_in(&flow, window, |this, _, window, cx| {
             this.sync_flow(window, cx)
         });
+        let edit_subscription = cx.subscribe_in(
+            &flow,
+            window,
+            |this, _, edit: &FlowEdit, window, cx| match edit {
+                FlowEdit::Connect(connection) => {
+                    if let (Some(from), Some(to)) = (
+                        connection.source_handle.as_deref(),
+                        connection.target_handle.as_deref(),
+                    ) {
+                        this.connect_canvas_ports(
+                            connection.source.as_ref(),
+                            from,
+                            connection.target.as_ref(),
+                            to,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                FlowEdit::MoveNodes(positions) => this.commit_canvas_positions(positions, window, cx),
+            },
+        );
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr(locale, "Search nodes")));
         let search_subscription = cx.subscribe_in(
@@ -241,6 +281,10 @@ impl Editor {
             flow_state,
             flow,
             _flow_subscription: subscription,
+            _flow_edit_subscription: edit_subscription,
+            flow_viewport: gpui_flow::Viewport::default(),
+            flow_selection_revision: 0,
+            flow_position_revision: 0,
             fields: vec![],
             field_subscriptions: vec![],
             selected: None,
@@ -264,9 +308,9 @@ impl Editor {
             gpu_label,
             undo: vec![],
             redo: vec![],
-            move_history: MoveHistory::default(),
             layout: BTreeMap::new(),
             focus: cx.focus_handle(),
+            graph_ports_focus: cx.focus_handle(),
             workspace,
             mode,
             preferences_file: preferences_path(),
@@ -287,6 +331,7 @@ impl Editor {
                 )
             }),
             controls_open: true,
+            fallback_fields: BTreeSet::new(),
             curve_gesture: None,
             browse_dir: None,
             browse_entries: Vec::new(),
@@ -295,6 +340,7 @@ impl Editor {
             browse_thumbnails: BTreeMap::new(),
             browse_missing_thumbnails: BTreeSet::new(),
             browse_generation: 0,
+            browse_loading_thumbnails: false,
             batch_counter: 0,
             batch_items: Vec::new(),
             batch_settings: BatchSettings::default(),
@@ -307,7 +353,7 @@ impl Editor {
             geometry: cx.new(|_| native_nodes::GeometryHelper::new(owner.clone())),
         };
         this.rebuild_flow(cx);
-        let enabled = this.workspace.viewer_open;
+        let enabled = this.workspace.viewer_open && mode == WorkspaceMode::Workflow;
         this.viewers.update(cx, |viewers, cx| {
             viewers.set_locale(locale, cx);
             viewers.set_enabled(enabled, window, cx);
@@ -329,6 +375,10 @@ impl Editor {
     }
     fn set_locale(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.locale = locale;
+        for field in &mut self.fields {
+            field.draft.set_locale(locale, field.error.as_mut());
+        }
+        self.refresh_graph_labels(cx);
         self.viewers
             .update(cx, |viewers, cx| viewers.set_locale(locale, cx));
         self.search.update(cx, |search, cx| {
@@ -369,7 +419,7 @@ impl Editor {
             0 => self.workspace.library_open = !self.workspace.library_open,
             1 => {
                 self.workspace.viewer_open = !self.workspace.viewer_open;
-                let enabled = self.workspace.viewer_open;
+                let enabled = self.workspace.viewer_open && self.mode == WorkspaceMode::Workflow;
                 self.viewers
                     .update(cx, |viewers, cx| viewers.set_enabled(enabled, window, cx));
             }
@@ -453,20 +503,17 @@ impl Editor {
         .size_full();
         // Copy what the chrome needs, then drop the flow-state borrow: building the
         // controls below needs `cx` mutably.
-        let (nodes, links, zoom, empty, connections) = {
+        let (nodes, links, zoom, empty, has_selection) = {
             let state = self.flow_state.read(cx);
             (
                 state.nodes.len(),
                 state.edges.len(),
                 state.viewport.zoom,
                 state.nodes.is_empty(),
-                state
-                    .edges
-                    .iter()
-                    .filter(|edge| edge.selected && edge.deletable)
-                    .count(),
+                self.selected.is_some() || state.edges.iter().any(|edge| edge.selected),
             )
         };
+        let selection_actions = self.graph_selection_actions(cx);
         div()
             .v_flex()
             .size_full()
@@ -525,12 +572,13 @@ impl Editor {
                                 links,
                                 if links == 1 { tr(locale, "link") } else { tr(locale, "links") }
                             ))
-                            .child(div().child(format!("{:.0}%", zoom * 100.0))),
+                            .child(if zoom < 0.01 {
+                                format!("{:.2}%", zoom * 100.0)
+                            } else {
+                                format!("{:.0}%", zoom * 100.0)
+                            }),
                     ),
             )
-            .when(connections > 0, |view| view.child(div().h_flex().gap_2().px_2().py_1().flex_shrink_0()
-                .child(message(locale, "{count} connections selected", &[("count", &connections.to_string())]))
-                .child(Button::new("disconnect-selection").small().label(tr(locale, "Disconnect")).tooltip(tr(locale, "Remove selected connections; keep their nodes")).on_click(cx.listener(move |this, _, window, cx| this.disconnect_selection(window, cx))))))
             .child(
                 div()
                     .id("workflow-canvas")
@@ -538,10 +586,6 @@ impl Editor {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.finish_canvas_move(window, cx)),
-                    )
                     .on_drop(cx.listener(move |this, drag: &LibraryDrag, window, cx| {
                         this.drop_library_node(drag, window, cx)
                     }))
@@ -553,6 +597,7 @@ impl Editor {
                         div()
                             .id("workflow-controls")
                             .test_support()
+                            .occlude()
                             .absolute()
                             .left(px(12.0))
                             .bottom(px(12.0))
@@ -572,6 +617,7 @@ impl Editor {
                         div()
                             .id("workflow-overview")
                             .test_support()
+                            .occlude()
                             .absolute()
                             .right(px(12.0))
                             .bottom(px(12.0))
@@ -621,7 +667,7 @@ impl Editor {
                                             div()
                                                 .mt_1()
                                                 .text_sm()
-                                                .text_color(rgb(t::ROOM_INK_FAINT))
+                                                .text_color(rgb(t::BENCH_INK_DIM))
                                                 .child(tr(locale, "Drag a node from the library into the workflow, or click one to add it.")),
                                         ),
                                 ),
@@ -650,14 +696,17 @@ impl Editor {
                             .text_ellipsis()
                             .child(self.status.clone()),
                     )
-                    .child(
-                        div()
-                            .font_family(t::Face::EdgeCode.family())
-                            .font_weight(t::Face::EdgeCode.weight())
-                            .text_size(t::Face::EdgeCode.size())
-                            .text_color(rgb(t::BENCH_INK_DIM))
-                            .child(t::code(tr(locale, "drag output to input"))),
-                    ),
+                    .when(!has_selection, |footer| {
+                        footer.child(
+                            div()
+                                .font_family(t::Face::EdgeCode.family())
+                                .font_weight(t::Face::EdgeCode.weight())
+                                .text_size(t::Face::EdgeCode.size())
+                                .text_color(rgb(t::BENCH_INK_DIM))
+                                .child(t::code(tr(locale, "drag output to input"))),
+                        )
+                    })
+                    .child(selection_actions),
             )
             .into_any_element()
     }
@@ -682,9 +731,10 @@ impl Editor {
     }
     fn reveal_canvas_node(&mut self, id: &str, cx: &mut Context<Self>) {
         let (width, height) = self.canvas_size;
+        let opens_controls = self.selected.as_deref() == Some(id) && self.controls_open;
         self.flow_state.update(cx, |state, _| {
             let bounds = state
-                .get_node(&SharedString::from(id.to_owned()))
+                .get_node_by_id(id)
                 .map(|node| {
                     (
                         node.position.x,
@@ -694,111 +744,145 @@ impl Editor {
                     )
                 });
             if let Some((x, y, w, h)) = bounds {
-                state.viewport.zoom = state.viewport.zoom.max(0.8).min(
-                    ((width - 16.0) / w)
-                        .min((height - 16.0) / h)
-                        .max(state.min_zoom),
-                );
-                state.set_center(x + w / 2.0, y + h / 2.0, width, height);
+                let starting_zoom = state.viewport.zoom;
+                let zoom = starting_zoom
+                    .max(0.8)
+                    .min(((width - 16.0) / w).max(native_nodes::WORKING_ZOOM));
+                // A frame selected in the overview has only its compact height
+                // measured. Leave room below it for the controls about to open.
+                let available = (height - 16.0).max(0.0) / zoom;
+                let height_to_centre =
+                    if opens_controls && starting_zoom < native_nodes::WORKING_ZOOM {
+                        available
+                    } else {
+                        h.min(available)
+                    };
+                state.viewport.zoom = zoom;
+                state.set_center(x + w / 2.0, y + height_to_centre / 2.0, width, height);
             }
         });
         self.flow.update(cx, |_, cx| cx.notify());
     }
+    fn jump_to_node(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_canvas_node(id, window, cx);
+        self.reveal_canvas_node(id, cx);
+        self.refresh_geometry_visibility(window, cx);
+    }
+
+    fn graph_labels(&self) -> impl Iterator<Item = (&str, String)> + '_ {
+        let locale = self.workspace.locale;
+        let nodes = self.session.editor.graph().nodes();
+        let mut names = HashMap::<&str, (usize, usize)>::new();
+        for node in nodes.values() {
+            names.entry(&node.descriptor.name).or_default().0 += 1;
+        }
+        nodes.values().map(move |node| {
+            let name = node.descriptor.name.as_str();
+            let (total, ordinal) = names.entry(name).or_default();
+            *ordinal += 1;
+            let name = tr(locale, name);
+            let label = if *total > 1 {
+                format!("{name} ({ordinal})")
+            } else {
+                name.to_owned()
+            };
+            (node.id.as_str(), label)
+        })
+    }
+
+    fn refresh_graph_labels(&self, cx: &mut Context<Self>) {
+        let mut labels: HashMap<_, _> = self.graph_labels().collect();
+        self.flow_state.update(cx, |state, _| {
+            for node in &mut state.nodes {
+                if let Some(label) = labels.remove(node.id.as_ref()) {
+                    node.label = label.into();
+                }
+            }
+        });
+    }
+
     fn canvas_navigation(&mut self, action: i8, cx: &mut Context<Self>) {
-        let (width, height) = self.canvas_size;
-        self.flow_state.update(cx, |state, _| match action {
-            -1 => state.zoom_out(width, height),
-            1 => state.zoom_in(width, height),
-            _ => state.fit_view(32.0, width, height),
+        let fallback = self.canvas_size;
+        self.flow_state.update(cx, |state, _| {
+            let (width, height) = state.canvas_bounds().map_or(fallback, |bounds| {
+                (bounds.size.width.as_f32(), bounds.size.height.as_f32())
+            });
+            match action {
+                -1 => state.zoom_out(width, height),
+                1 => state.zoom_in(width, height),
+                _ => state.fit_view(32.0, width, height),
+            }
         });
         self.flow.update(cx, |_, cx| cx.notify());
     }
     fn rebuild_flow(&mut self, cx: &mut Context<Self>) {
-        let locale = self.workspace.locale;
         self.pending_canvas_focus = None;
-        self.move_history.reset();
-        let nodes =
+        let nodes: Vec<_> =
             self.session
                 .editor
                 .graph()
                 .nodes()
                 .values()
+                .zip(self.graph_labels())
                 .enumerate()
-                .map(|(i, node)| {
+                .map(|(i, (node, (_, label)))| {
                     let (x, y) = self
                         .layout
                         .get(node.id.as_str())
                         .copied()
                         .unwrap_or((40.0 + (i % 2) as f32 * 440.0, 40.0 + (i / 2) as f32 * 240.0));
-                    let inputs = node
+                    let input_handles = node
                         .descriptor
                         .inputs
                         .iter()
-                        .map(|port| {
-                            (
-                                port.id.clone(),
-                                format!(
-                                    "{} in · {}",
-                                    port.name,
-                                    port.data_type.rsplit('.').next().unwrap_or(&port.data_type)
-                                ),
-                            )
-                        })
-                        .chain(
-                            node.exposed_parameters
-                                .iter()
-                                .filter(|id| {
-                                    !node.descriptor.inputs.iter().any(|port| port.id == **id)
-                                })
-                                .map(|id| {
-                                    (
-                                        id.clone(),
-                                        node.descriptor
-                                            .parameter(id)
-                                            .map(|parameter| {
-                                                format!("{} in · parameter", parameter.name)
-                                            })
-                                            .unwrap_or_else(|| id.clone()),
-                                    )
-                                }),
-                        );
-                    let handles =
-                        inputs
-                            .enumerate()
-                            .map(|(index, (id, label))| {
-                                HandleDef::target(HandlePosition::Left)
-                                    .id(id)
-                                    .label(tr(locale, &label).to_owned())
-                                    .offset(64.0 + index as f32 * 26.0)
-                            })
-                            .chain(node.descriptor.outputs.iter().enumerate().map(
-                                |(index, port)| {
-                                    HandleDef::source(HandlePosition::Right)
-                                        .id(port.id.clone())
-                                        .label(format!(
-                                            "{} out · {}",
-                                            port.name,
-                                            port.data_type
-                                                .rsplit('.')
-                                                .next()
-                                                .unwrap_or(&port.data_type)
-                                        ))
-                                        .offset(64.0 + index as f32 * 26.0)
-                                },
-                            ))
-                            .collect();
+                        .map(|port| (port.id.as_str(), port.name.as_str(), port.data_type.as_str()))
+                        .chain(node.exposed_parameters.iter().filter_map(|id| {
+                            if node.descriptor.input(id).is_some() {
+                                return None;
+                            }
+                            let parameter = node.descriptor.parameter(id)?;
+                            let kind = match parameter.parameter_type {
+                                ParameterType::Float => "value.Float",
+                                ParameterType::Integer => "value.Integer",
+                                ParameterType::Boolean => "value.Boolean",
+                                ParameterType::String => "value.String",
+                            };
+                            Some((id.as_str(), parameter.name.as_str(), kind))
+                        }))
+                        .enumerate()
+                        .map(|(index, (id, name, data_type))| {
+                            HandleDef::target(HandlePosition::Left)
+                                .id(id.to_owned())
+                                .label(port_caption(name, data_type))
+                                .color(t::data_type_color(Some(data_type)))
+                                .offset(64.0 + index as f32 * 26.0)
+                        });
+                    let output_handles = node.descriptor.outputs.iter().enumerate().map(
+                        |(index, port)| {
+                            HandleDef::source(HandlePosition::Right)
+                                .id(port.id.clone())
+                                .label(port_caption(&port.name, &port.data_type))
+                                .color(t::data_type_color(Some(&port.data_type)))
+                                .offset(64.0 + index as f32 * 26.0)
+                        },
+                    );
                     let mut view = FlowNode::new(node.id.as_str().to_owned(), x, y)
-                        .label(
-                            self.session
-                                .localized_node_label(node.id.as_str(), self.workspace.locale),
-                        )
+                        .label(label)
                         .node_type(node.type_id.clone())
-                        .handles(handles)
+                        .handles(input_handles.chain(output_handles).collect())
                         .size(332.0, 112.0);
                     view.selected = self.selected.as_deref() == Some(node.id.as_str());
                     view
                 })
                 .collect();
+        // Default placement joins the document once, on topology rebuild,
+        // rather than re-collecting the entire layout on canvas notifications.
+        for node in &nodes {
+            if !self.layout.contains_key(node.id.as_ref()) {
+                self.layout
+                    .insert(node.id.to_string(), (node.position.x, node.position.y));
+            }
+        }
         let edges = self
             .session
             .editor
@@ -866,6 +950,7 @@ impl Editor {
                     rawweave_project::types_compatible(expected, &output.data_type)
                 })
             }));
+            state.reset_gestures();
             state.set_nodes(nodes);
             state.set_edges(edges);
         });
@@ -928,143 +1013,86 @@ impl Editor {
         if self.flow_state.read(cx).drag_state.is_none() {
             return;
         }
-        self.flow_state.update(cx, |state, _| {
-            state.drag_state = None;
-            for node in &mut state.nodes {
-                node.dragging = false;
-            }
-        });
-        self.sync_flow(window, cx);
+        let positions = self
+            .flow_state
+            .update(cx, |state, _| state.finish_node_drag());
+        self.commit_canvas_positions(&positions, window, cx);
         self.flow.update(cx, |_, cx| cx.notify());
     }
-    fn sync_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let nodes = self.flow_state.read(cx).nodes.clone();
-        let edges = self.flow_state.read(cx).edges.clone();
-        let old = self.document();
-        let mut candidate = self.session.editor.clone();
-        let result = (|| -> Result<(), String> {
-            let removed: Vec<_> = candidate
-                .graph()
-                .nodes()
-                .keys()
-                .filter(|id| !nodes.iter().any(|n| n.id.as_ref() == id.as_str()))
-                .cloned()
-                .collect();
-            for id in removed {
-                candidate
-                    .remove_node(id.as_str())
-                    .map_err(|e| e.to_string())?;
-            }
-            for node in &nodes {
-                if candidate
-                    .graph()
-                    .node(&CoreNodeId::from(node.id.as_ref()))
-                    .is_none()
-                {
-                    candidate
-                        .add_node(
-                            node.id.as_ref(),
-                            node.node_type
-                                .as_ref()
-                                .ok_or("node type is missing")?
-                                .as_ref(),
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            let disconnected: Vec<_> = candidate
-                .graph()
-                .edges()
-                .iter()
-                .filter(|e| {
-                    !edges.iter().any(|f| {
-                        f.source.as_ref() == e.from_node.as_str()
-                            && f.target.as_ref() == e.to_node.as_str()
-                            && f.source_handle.as_deref() == Some(e.from_port.as_str())
-                            && f.target_handle.as_deref() == Some(e.to_port.as_str())
-                    })
-                })
-                .cloned()
-                .collect();
-            for e in disconnected {
-                candidate
-                    .disconnect(
-                        e.from_node.as_str(),
-                        &e.from_port,
-                        e.to_node.as_str(),
-                        &e.to_port,
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            for e in &edges {
-                let from = e.source_handle.as_deref().ok_or("source port is missing")?;
-                let to = e.target_handle.as_deref().ok_or("target port is missing")?;
-                if !candidate.graph().edges().iter().any(|f| {
-                    f.from_node.as_str() == e.source.as_ref()
-                        && f.to_node.as_str() == e.target.as_ref()
-                        && f.from_port == from
-                        && f.to_port == to
-                }) {
-                    candidate
-                        .connect(e.source.as_ref(), from, e.target.as_ref(), to)
-                        .map_err(|error| {
-                            format!(
-                                "Cannot connect {} · {from} to {} · {to}: {error}",
-                                self.session.node_label(e.source.as_ref()),
-                                self.session.node_label(e.target.as_ref())
-                            )
-                        })?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.status = error;
-            self.rebuild_flow(cx);
-            cx.notify();
+
+    fn commit_canvas_positions(
+        &mut self,
+        positions: &[(gpui_flow::NodeId, gpui_flow::FlowPoint)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if positions.is_empty() {
             return;
         }
-        let changed = candidate.graph().revision() != self.session.editor.graph().revision();
-        if changed {
-            self.move_history.reset();
-            if let Ok(old) = &old {
-                self.remember(old.clone());
-            }
-            self.session.editor = candidate;
-        }
-        self.layout = nodes
-            .iter()
-            .map(|n| (n.id.to_string(), (n.position.x, n.position.y)))
-            .collect();
-        if !changed && let Ok(before) = old {
-            let dragging = self.flow_state.read(cx).drag_state.is_some();
-            let after = if dragging {
-                Ok(String::new())
+        // During a drag only the canvas projection moves. The authored layout
+        // still contains the old positions, so capture it once on completion.
+        let old = self.document();
+        for (node, point) in positions {
+            if let Some(position) = self.layout.get_mut(node.as_ref()) {
+                *position = (point.x, point.y);
             } else {
-                self.document()
-            };
-            if let Ok(after) = after
-                && let Some(before) = self.move_history.observe(dragging, before, &after)
-            {
-                self.remember(before);
+                self.layout.insert(node.to_string(), (point.x, point.y));
             }
         }
-        let selected = nodes.iter().find(|n| n.selected).map(|n| n.id.to_string());
-        if selected != self.selected {
+        if let Ok(old) = old {
+            self.remember(old);
+        }
+        self.refresh_geometry_visibility(window, cx);
+        cx.notify();
+    }
+
+    fn select_canvas_node(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_canvas_move(window, cx);
+        if self.flow_state.update(cx, |state, _| state.select_node(id, false)) {
+            self.sync_flow(window, cx);
+            self.flow.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn sync_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.flow_state.read(cx);
+        let viewport = state.viewport;
+        let selection_revision = state.selection_revision();
+        let position_revision = state.position_revision();
+        let selection_changed = self.flow_selection_revision != selection_revision;
+        let positions_changed = self.flow_position_revision != position_revision;
+        let camera_changed = self.flow_viewport != viewport;
+        let zoom_changed = self.flow_viewport.zoom != viewport.zoom;
+
+        // Only selection events need to look at nodes. Camera navigation and
+        // pointer motion never touch the document or parameter drafts.
+        let selected = selection_changed
+            .then(|| state.nodes.iter().find(|node| node.selected).map(|node| node.id.as_ref()))
+            .filter(|id| *id != self.selected.as_deref())
+            .map(|id| id.map(str::to_owned));
+        self.flow_selection_revision = selection_revision;
+        self.flow_position_revision = position_revision;
+        self.flow_viewport = viewport;
+
+        if let Some(selected) = selected {
             self.selected = selected;
             self.rebuild_fields(window, cx);
             self.refresh_geometry(window, cx);
             self.flow.update(cx, |_, cx| cx.notify());
+        } else if camera_changed {
+            self.refresh_geometry_visibility(window, cx);
         }
-        if changed {
-            self.session.reconcile_target();
-            self.request_preview(window, cx);
+        if camera_changed || positions_changed || selection_changed {
+            self.minimap.update(cx, |_, cx| cx.notify());
         }
-        cx.notify();
+        if selection_changed || zoom_changed {
+            cx.notify();
+        }
     }
     fn rebuild_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fields.clear();
         self.field_subscriptions.clear();
+        self.fallback_fields.clear();
         self.controls_open = true;
         self.curve_gesture = None;
         let Some(node) = self
@@ -1088,7 +1116,7 @@ impl Editor {
                 .clone();
             let ux = parameter_ux(&node.type_id, &descriptor);
             let exposed = node.exposed_parameters.contains(&descriptor.id);
-            let draft = ParameterDraft::new(descriptor, ux, value);
+            let draft = ParameterDraft::new(descriptor, ux, value).with_locale(self.workspace.locale);
             let state: AnyInputState = if draft.ux.multiline {
                 cx.new(|cx| {
                     TextareaState::new(window, cx)
@@ -1359,6 +1387,21 @@ impl Editor {
         self.sync_field_slider(index, window, cx);
         cx.notify();
     }
+    fn reset_parameter_fallback(
+        &mut self,
+        node: &str,
+        port: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.as_deref() == Some(node)
+            && let Some(index) = self.fields.iter().position(|field| field.draft.descriptor.id == port)
+            && self.fallback_fields.remove(&index)
+        {
+            self.cancel_field(index, window, cx);
+        }
+    }
+
     fn reset_field(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(node_id) = self.selected.clone() else {
             return;
@@ -1412,6 +1455,7 @@ impl Editor {
                     self.remember(old);
                 }
                 self.fields[index].exposed = !exposed;
+                self.reset_parameter_fallback(&node_id, &id, window, cx);
                 self.rebuild_flow(cx);
                 self.request_preview(window, cx);
             }
@@ -1757,7 +1801,7 @@ impl Editor {
                                     };
                                     this.workspace_epoch = this.workspace_epoch.wrapping_add(1);
                                     this.viewers.update(cx, |viewers, cx| {
-                                        viewers.set_enabled(true, window, cx)
+                                        viewers.set_enabled(this.mode == WorkspaceMode::Workflow, window, cx)
                                     });
                                     this.persist_workspace();
                                     cx.notify();
@@ -1898,45 +1942,8 @@ impl Editor {
         })
         .detach();
     }
-    fn disconnect_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_canvas_move(window, cx);
-        self.flow_state.update(cx, |state, _| {
-            state
-                .edges
-                .retain(|edge| !(edge.selected && edge.deletable))
-        });
-        self.sync_flow(window, cx);
-        self.flow.update(cx, |_, cx| cx.notify());
-    }
     fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flow_state.update(cx, |state, _| {
-            let removed: Vec<_> = state
-                .nodes
-                .iter()
-                .filter(|n| n.selected && n.deletable)
-                .map(|n| n.id.clone())
-                .collect();
-            let nodes = state
-                .nodes
-                .iter()
-                .filter(|n| !removed.contains(&n.id))
-                .cloned()
-                .collect();
-            let edges = state
-                .edges
-                .iter()
-                .filter(|e| {
-                    !removed.contains(&e.source)
-                        && !removed.contains(&e.target)
-                        && !(e.selected && e.deletable)
-                })
-                .cloned()
-                .collect();
-            state.set_nodes(nodes);
-            state.set_edges(edges);
-        });
-        self.sync_flow(window, cx);
-        self.flow.update(cx, |_, cx| cx.notify());
+        self.delete_graph_selection(false, window, cx);
     }
     fn selected_output_types(&self) -> Vec<String> {
         self.selected
@@ -2149,6 +2156,12 @@ impl Editor {
         if mode != WorkspaceMode::Workflow {
             self.finish_canvas_move(window, cx);
         }
+        let viewer_open = self.workspace.viewer_open && mode == WorkspaceMode::Workflow;
+        self.viewers.update(cx, |viewers, cx| {
+            viewers.set_enabled(viewer_open, window, cx)
+        });
+        self.refresh_geometry_visibility(window, cx);
+        self.load_browse_thumbnails(window, cx);
         self.status = match mode {
             WorkspaceMode::Browse => "Browse · open a folder, then develop a frame".into(),
             WorkspaceMode::Workflow => "Workflow · the graph is the document".into(),
@@ -2191,6 +2204,7 @@ impl Editor {
     ) {
         let locale = self.workspace.locale;
         self.browse_generation += 1;
+        self.browse_loading_thumbnails = false;
         let generation = self.browse_generation;
         self.browse_dir = Some(dir.clone());
         self.browse_entries.clear();
@@ -2211,57 +2225,67 @@ impl Editor {
             .spawn(async move { browse::scan_folder(&scan_dir) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let select = select;
-            let paths = this
-                .update_in(cx, |this, _, cx| {
-                    if generation != this.browse_generation {
-                        return Vec::new();
-                    }
-                    let paths = match result {
-                        Ok(scan) => {
-                            this.browse_truncated = scan.truncated;
-                            this.browse_entries = scan.entries;
-                            this.browse_selected = select
-                                .filter(|selected| {
-                                    this.browse_entries
-                                        .iter()
-                                        .any(|entry| &entry.path == selected)
-                                })
-                                .or_else(|| {
-                                    this.browse_entries.first().map(|entry| entry.path.clone())
-                                });
-                            let suffix = if scan.truncated {
-                                message(
-                                    locale,
-                                    " · listing the first {count}",
-                                    &[("count", &browse::MAX_BROWSE_ENTRIES.to_string())],
-                                )
-                            } else {
-                                String::new()
-                            };
-                            this.status = message(
+            let _ = this.update_in(cx, |this, window, cx| {
+                if generation != this.browse_generation {
+                    return;
+                }
+                match result {
+                    Ok(scan) => {
+                        this.browse_truncated = scan.truncated;
+                        this.browse_entries = scan.entries;
+                        this.browse_selected = select
+                            .filter(|selected| {
+                                this.browse_entries.iter().any(|entry| &entry.path == selected)
+                            })
+                            .or_else(|| this.browse_entries.first().map(|entry| entry.path.clone()));
+                        let suffix = if scan.truncated {
+                            message(
                                 locale,
-                                "{count} images in {path}{suffix}",
-                                &[
-                                    ("count", &this.browse_entries.len().to_string()),
-                                    ("path", &dir.display().to_string()),
-                                    ("suffix", &suffix),
-                                ],
-                            );
-                            this.browse_entries
-                                .iter()
-                                .map(|entry| entry.path.clone())
-                                .collect()
-                        }
-                        Err(error) => {
-                            this.status = error;
-                            Vec::new()
-                        }
-                    };
-                    cx.notify();
-                    paths
-                })
-                .unwrap_or_default();
+                                " · listing the first {count}",
+                                &[("count", &browse::MAX_BROWSE_ENTRIES.to_string())],
+                            )
+                        } else {
+                            String::new()
+                        };
+                        this.status = message(
+                            locale,
+                            "{count} images in {path}{suffix}",
+                            &[
+                                ("count", &this.browse_entries.len().to_string()),
+                                ("path", &dir.display().to_string()),
+                                ("suffix", &suffix),
+                            ],
+                        );
+                        this.load_browse_thumbnails(window, cx);
+                    }
+                    Err(error) => this.status = error,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn load_browse_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != WorkspaceMode::Browse || self.browse_loading_thumbnails {
+            return;
+        }
+        let paths: Vec<_> = self
+            .browse_entries
+            .iter()
+            .filter(|entry| {
+                !self.browse_thumbnails.contains_key(&entry.path)
+                    && !self.browse_missing_thumbnails.contains(&entry.path)
+            })
+            .map(|entry| entry.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.browse_loading_thumbnails = true;
+        let generation = self.browse_generation;
+        cx.spawn_in(window, async move |this, cx| {
             for path in paths {
                 let queued = path.clone();
                 let task = cx
@@ -2273,16 +2297,20 @@ impl Editor {
                         if generation != this.browse_generation {
                             return false;
                         }
+                        if this.mode != WorkspaceMode::Browse {
+                            this.browse_loading_thumbnails = false;
+                            return false;
+                        }
                         match result.and_then(|frame| {
                             let dimensions = frame.full_dimensions;
                             native_viewer::upload(&frame).map(|image| (image, dimensions))
                         }) {
                             Ok((image, dimensions)) => {
                                 this.browse_thumbnails
-                                    .insert(path.clone(), (image, dimensions));
+                                    .insert(path, (image, dimensions));
                             }
                             Err(_) => {
-                                this.browse_missing_thumbnails.insert(path.clone());
+                                this.browse_missing_thumbnails.insert(path);
                             }
                         }
                         cx.notify();
@@ -2290,12 +2318,16 @@ impl Editor {
                     })
                     .unwrap_or(false);
                 if !keep {
-                    break;
+                    return;
                 }
             }
+            let _ = this.update_in(cx, |this, _, _| {
+                if generation == this.browse_generation {
+                    this.browse_loading_thumbnails = false;
+                }
+            });
         })
         .detach();
-        cx.notify();
     }
     fn develop_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locale = self.workspace.locale;
@@ -2304,7 +2336,7 @@ impl Editor {
             cx.notify();
             return;
         };
-        self.mode = WorkspaceMode::Workflow;
+        self.set_mode(WorkspaceMode::Workflow, window, cx);
         self.open_path(path, window, cx);
     }
     /// Append a folder's images to the queue, once each.
@@ -3161,9 +3193,11 @@ impl Render for Editor {
                     ),
             )
             .into_any_element();
-        let canvas_panel = self.canvas_panel(cx);
-        let searching = !self.search.read(cx).value().trim().is_empty();
-        let groups = self.library_nodes(cx);
+        let canvas_panel = (self.mode == WorkspaceMode::Workflow).then(|| self.canvas_panel(cx));
+        let library_visible = self.mode == WorkspaceMode::Workflow && self.workspace.library_open;
+        let searching = library_visible && !self.search.read(cx).value().trim().is_empty();
+        let groups = if library_visible { self.library_nodes(cx) } else { Vec::new() };
+        let library_context = library_visible.then(|| self.library_graph_context(cx)).flatten();
         let library_count = groups.iter().map(|(_, nodes)| nodes.len()).sum::<usize>();
         let library = groups
             .into_iter()
@@ -3229,8 +3263,12 @@ impl Render for Editor {
                                 kind: kind.clone(),
                                 label: tr(locale, &descriptor.name).to_owned(),
                             };
+                            let actions =
+                                self.library_graph_actions(&descriptor, library_context.as_ref(), cx);
                             div()
                                 .id(SharedString::from(format!("drag-{kind}")))
+                                .h_flex()
+                                .items_center()
                                 .border_b_1()
                                 .border_color(rgb(t::ROOM_LINE))
                                 .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
@@ -3238,6 +3276,8 @@ impl Render for Editor {
                                     Button::new(SharedString::from(kind.clone()))
                                         .accessibility_label(tooltip.clone())
                                         .justify_start()
+                                        .flex_1()
+                                        .min_w_0()
                                         .icon(IconName::Plus)
                                         .ghost()
                                         .h_auto()
@@ -3279,6 +3319,7 @@ impl Render for Editor {
                                             this.add_library_node(&kind, None, window, cx)
                                         })),
                                 )
+                                .children(actions)
                         }))
                     })
                     .into_any_element()
@@ -3360,7 +3401,7 @@ impl Render for Editor {
             .when(self.mode == WorkspaceMode::Batch, |view| {
                 view.child(div().flex_1().min_h_0().child(self.batch_panel(cx)))
             })
-            .when(self.mode == WorkspaceMode::Workflow, |view| view.child(
+            .when_some(canvas_panel, |view, canvas_panel| view.child(
                 div().id("workbench-scroll").test_support().flex_1().min_h_0().overflow_x_scroll()
                     .child(div().h_full().w_full().min_w(px(
                         280.0 + if self.workspace.library_open { self.workspace.library_width } else { 0.0 }
@@ -3451,6 +3492,21 @@ impl Render for Editor {
             )
     }
 }
+// Position already communicates direction. Keep the type when the port's name
+// does not spell it out (e.g. Exposure · Float).
+fn port_caption(name: &str, data_type: &str) -> String {
+    let kind = data_type.rsplit('.').next().unwrap_or(data_type);
+    if name
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .eq(kind.bytes())
+    {
+        name.to_owned()
+    } else {
+        format!("{name} · {kind}")
+    }
+}
+
 /// Map the design's casts onto the component theme once, so shared controls
 /// (buttons, inputs, menus, resizable handles) are in the world too.
 fn configure_theme(cx: &mut App) {

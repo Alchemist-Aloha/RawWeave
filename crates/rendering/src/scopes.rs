@@ -330,17 +330,32 @@ impl ScopeAnalysis {
         })
     }
     pub fn clipping_overlay(&self) -> Result<Raster, ScopeError> {
+        self.clipping_overlay_with_cancellation(None)
+    }
+
+    pub fn clipping_overlay_with_cancellation(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Raster, ScopeError> {
         let bytes = byte_count(self.dimensions, MAX_EDGE)?;
         if self.clipping.len() != bytes / 4 {
             return Err(ScopeError::InvalidBuffer);
         }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ScopeError::Cancelled);
+        }
         let mut bgra = Vec::with_capacity(bytes);
-        for flags in &self.clipping {
-            bgra.extend(match *flags {
-                0 => [0, 0, 0, 0],
-                SHADOW => [255, 124, 34, 170],
-                _ => [52, 52, 255, 170],
-            });
+        for chunk in self.clipping.chunks(4096) {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(ScopeError::Cancelled);
+            }
+            for flags in chunk {
+                bgra.extend(match *flags {
+                    0 => [0, 0, 0, 0],
+                    SHADOW => [255, 124, 34, 170],
+                    _ => [52, 52, 255, 170],
+                });
+            }
         }
         Ok(Raster {
             dimensions: self.dimensions,

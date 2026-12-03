@@ -793,6 +793,19 @@ pub struct ArtifactStore {
     limits: ArtifactImportLimits,
 }
 
+impl PartialEq for ArtifactStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.limits == other.limits
+            && match (&self.backend, &other.backend) {
+                (ArtifactStoreBackend::Memory(a), ArtifactStoreBackend::Memory(b)) => {
+                    Arc::ptr_eq(a, b)
+                }
+                (ArtifactStoreBackend::File(a), ArtifactStoreBackend::File(b)) => a == b,
+                _ => false,
+            }
+    }
+}
+
 impl Default for ArtifactStore {
     fn default() -> Self {
         Self::memory()

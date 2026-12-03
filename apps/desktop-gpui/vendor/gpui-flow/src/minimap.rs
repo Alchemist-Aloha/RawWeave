@@ -211,7 +211,7 @@ fn pan_to_minimap_point(
     container: (f32, f32),
     cx: &mut App,
 ) {
-    state.update(cx, |state, _| {
+    state.update(cx, |state, cx| {
         let (graph_bounds, _) = compute_graph_bounds(state);
         if graph_bounds.2 <= 0.0 || graph_bounds.3 <= 0.0 {
             return;
@@ -229,9 +229,13 @@ fn pan_to_minimap_point(
         let flow_x = (mx - offset_x) / scale + graph_bounds.0;
         let flow_y = (my - offset_y) / scale + graph_bounds.1;
 
-        // Center the viewport on this flow point.
-        state.viewport.x = container.0 / 2.0 - flow_x * state.viewport.zoom;
-        state.viewport.y = container.1 / 2.0 - flow_y * state.viewport.zoom;
+        // Center the viewport on this flow point. Other views observe the
+        // shared camera so panning the overview also redraws the graph.
+        let old = state.viewport;
+        state.set_center(flow_x, flow_y, container.0, container.1);
+        if state.viewport != old {
+            cx.notify();
+        }
     });
 }
 
@@ -321,9 +325,9 @@ fn paint_minimap(
 
     // Paint viewport indicator
     let viewport = &state.viewport;
-    // The canvas is embedded at an origin, so screen origin is not flow zero.
-    let vp_left = (-viewport.x - state.canvas_origin.x) / viewport.zoom;
-    let vp_top = (-viewport.y - state.canvas_origin.y) / viewport.zoom;
+    // Viewport offsets are already relative to the graph's measured canvas.
+    let vp_left = -viewport.x / viewport.zoom;
+    let vp_top = -viewport.y / viewport.zoom;
     let vp_width = container.0 / viewport.zoom;
     let vp_height = container.1 / viewport.zoom;
 

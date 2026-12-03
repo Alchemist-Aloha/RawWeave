@@ -13,6 +13,7 @@ Integration changes:
 - Fixed the unused default-renderer callback so dark node labels remain readable.
 - Added embedded-canvas origin to handle/edge coordinates and zoom/selection calculations.
 - Separated multiple ports on the same node side; painting and hit testing share handle-center calculation.
+- Added world-scale node corners, fixed-width selection borders, typed socket rings, and an exact snapped-socket highlight. Cross-grid lines stay uniform under subpixel pan.
 - Removed duplicate dead handle-center helper; rustfmt applied.
 
-The native app observes flow changes and validates them through RawWeave's Rust graph engine. Upstream connection callbacks are not used as the source of truth. The embedding/port regression is in `tests/embedded.rs`.
+RawWeave enables external edits: the widget emits completed node moves and connection requests rather than mutating its own graph history. Pointer selection distinguishes replacement from additive gestures. Rendering and edge hit testing use the measured embedded canvas; Fit can go below the manual zoom floor. The embedding/port regression is in `tests/embedded.rs`.

@@ -65,6 +65,8 @@ pub enum ColorError {
     /// Reduced RGB buffers must retain a valid full-size coordinate grid.
     #[error("invalid preview sampling geometry")]
     InvalidPreviewSampling,
+    #[error("color conversion cancelled")]
+    Cancelled,
     /// A color sample must be finite.
     #[error("color sample at pixel {pixel}, channel {channel} is not finite")]
     NonFiniteSample { pixel: usize, channel: usize },
@@ -352,13 +354,28 @@ pub trait DisplayTransform: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SrgbDisplayTransform;
 
-impl DisplayTransform for SrgbDisplayTransform {
-    fn transform(&self, scene: &SceneLinearRGB) -> Result<DisplayRGB, ColorError> {
+impl SrgbDisplayTransform {
+    /// Apply the same transform with cooperative cancellation between batches
+    /// of display-code pixels. The callback should stay true once cancelled.
+    pub fn transform_with_cancellation(
+        &self,
+        scene: &SceneLinearRGB,
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<DisplayRGB, ColorError> {
+        if is_cancelled() {
+            return Err(ColorError::Cancelled);
+        }
         let srgb_scene = MatrixWorkingSpaceTransform::new(WorkingSpace::Srgb).transform(scene)?;
         let workers = std::thread::available_parallelism().map_or(1, usize::from);
-        let pixels = encode_display_pixels(srgb_scene.pixels(), workers);
+        let pixels = encode_display_pixels(srgb_scene.pixels(), workers, &is_cancelled)?;
         DisplayRGB::new(srgb_scene.dimensions(), pixels, WorkingSpace::Srgb)
             .and_then(|display| display.with_sampling(scene.sampling()))
+    }
+}
+
+impl DisplayTransform for SrgbDisplayTransform {
+    fn transform(&self, scene: &SceneLinearRGB) -> Result<DisplayRGB, ColorError> {
+        self.transform_with_cancellation(scene, || false)
     }
 
     fn name(&self) -> &'static str {
@@ -650,10 +667,22 @@ fn fit_srgb_gamut(mut pixel: [f32; 3]) -> [f32; 3] {
     pixel
 }
 
-fn encode_display_pixels(pixels: &[[f32; 3]], workers: usize) -> Vec<[f32; 3]> {
+fn encode_display_pixels(
+    pixels: &[[f32; 3]],
+    workers: usize,
+    is_cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<Vec<[f32; 3]>, ColorError> {
+    if is_cancelled() {
+        return Err(ColorError::Cancelled);
+    }
     let encode = |input: &[[f32; 3]], output: &mut [[f32; 3]]| {
-        for (pixel, encoded) in input.iter().zip(output) {
-            *encoded = fit_srgb_gamut(*pixel).map(encode_srgb);
+        for (input, output) in input.chunks(4096).zip(output.chunks_mut(4096)) {
+            if is_cancelled() {
+                return;
+            }
+            for (pixel, encoded) in input.iter().zip(output) {
+                *encoded = fit_srgb_gamut(*pixel).map(encode_srgb);
+            }
         }
     };
     // ponytail: at most eight per-call workers; use a shared pool if concurrent
@@ -662,7 +691,7 @@ fn encode_display_pixels(pixels: &[[f32; 3]], workers: usize) -> Vec<[f32; 3]> {
     let mut output = vec![[0.0; 3]; pixels.len()];
     if workers == 1 {
         encode(pixels, &mut output);
-        return output;
+        return if is_cancelled() { Err(ColorError::Cancelled) } else { Ok(output) };
     }
     let chunk_size = pixels.len().div_ceil(workers);
     let failed = std::thread::scope(|scope| {
@@ -681,7 +710,7 @@ fn encode_display_pixels(pixels: &[[f32; 3]], workers: usize) -> Vec<[f32; 3]> {
     if failed {
         encode(pixels, &mut output);
     }
-    output
+    if is_cancelled() { Err(ColorError::Cancelled) } else { Ok(output) }
 }
 
 /// ACES filmic fit (Narkowicz 2015) on signed scene values: sign kept, no display clamp.
@@ -742,13 +771,25 @@ mod tests {
                 })
                 .collect();
             for workers in [0, 1, 2, 8, usize::MAX] {
-                let actual: Vec<_> = super::encode_display_pixels(&pixels, workers)
+                let actual: Vec<_> = super::encode_display_pixels(&pixels, workers, &|| false)
+                    .unwrap()
                     .into_iter()
                     .map(|pixel| pixel.map(f32::to_bits))
                     .collect();
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn display_encoding_stops_between_pixel_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let checks = AtomicUsize::new(0);
+        let result = super::encode_display_pixels(&vec![[0.5; 3]; 8192], 1, &|| {
+            checks.fetch_add(1, Ordering::Relaxed) >= 2
+        });
+        assert_eq!(result, Err(super::ColorError::Cancelled));
+        assert_eq!(checks.into_inner(), 4);
     }
 
     #[test]

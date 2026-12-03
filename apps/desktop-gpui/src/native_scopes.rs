@@ -8,7 +8,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rawweave_gpui::i18n::{Locale, message, tr};
-use rawweave_gpui::{PreviewFrame, Session};
+use rawweave_gpui::PreviewFrame;
 use rawweave_image::Dimensions;
 use rawweave_rendering::{
     CancellationToken,
@@ -16,38 +16,37 @@ use rawweave_rendering::{
 };
 use std::sync::Arc;
 
-pub struct AnalyzedFrame {
-    pub frame: PreviewFrame,
+pub struct FrameAnalysis {
     pub analysis: Arc<ScopeAnalysis>,
     pub clipping: Option<Raster>,
 }
-pub fn render_frame(
-    session: &Session,
-    mip: u8,
+
+pub fn analyze_frame(
+    frame: &PreviewFrame,
+    existing: Option<Arc<ScopeAnalysis>>,
     cancellation: &CancellationToken,
     clipping: bool,
-) -> Result<AnalyzedFrame, String> {
-    let frame = session.preview(mip, cancellation)?;
-    let analysis = analyze_bgra(
-        frame.dimensions,
-        &frame.bgra,
-        AnalysisOptions::default(),
-        cancellation,
-    )
-    .map_err(|e| e.to_string())?;
-    let clipping = if clipping {
-        Some(analysis.clipping_overlay().map_err(|e| e.to_string())?)
-    } else {
-        None
+) -> Result<FrameAnalysis, String> {
+    let analysis = match existing {
+        Some(analysis) => analysis,
+        None => Arc::new(
+            analyze_bgra(
+                frame.dimensions,
+                &frame.bgra,
+                AnalysisOptions::default(),
+                cancellation,
+            )
+            .map_err(|error| error.to_string())?,
+        ),
     };
+    let clipping = clipping
+        .then(|| analysis.clipping_overlay_with_cancellation(Some(cancellation)))
+        .transpose()
+        .map_err(|error| error.to_string())?;
     if cancellation.is_cancelled() {
         return Err("Scope analysis cancelled".into());
     }
-    Ok(AnalyzedFrame {
-        frame,
-        analysis: Arc::new(analysis),
-        clipping,
-    })
+    Ok(FrameAnalysis { analysis, clipping })
 }
 pub fn upload_raster(raster: Raster) -> Result<Arc<RenderImage>, String> {
     let buffer = image::RgbaImage::from_raw(
@@ -62,7 +61,8 @@ pub fn upload_raster(raster: Raster) -> Result<Arc<RenderImage>, String> {
 }
 #[cfg(test)]
 mod tests {
-    use super::render_frame;
+    use super::analyze_frame;
+    use std::sync::Arc;
     use rawweave_gpui::{Session, Source};
     use rawweave_image::{Dimensions, Image};
     use rawweave_rendering::CancellationToken;
@@ -75,21 +75,25 @@ mod tests {
                 Image::from_pixels(4, 2, vec![[1.0, 0.0, 0.0, 1.0]; 8]).unwrap(),
             ))
             .unwrap();
-        let result = render_frame(&session, 1, &CancellationToken::new(), true).unwrap();
-        assert_eq!(result.frame.dimensions, Dimensions::new(2, 1));
-        assert_eq!(result.frame.full_dimensions, Dimensions::new(4, 2));
-        assert_eq!(result.analysis.dimensions(), result.frame.dimensions);
+        let frame = session.preview(1, &CancellationToken::new()).unwrap();
+        let result = analyze_frame(&frame, None, &CancellationToken::new(), false).unwrap();
+        assert_eq!(frame.dimensions, Dimensions::new(2, 1));
+        assert_eq!(frame.full_dimensions, Dimensions::new(4, 2));
+        assert_eq!(result.analysis.dimensions(), frame.dimensions);
         assert_eq!(result.analysis.highlight_count, 2);
-        assert_eq!(result.clipping.unwrap().dimensions, result.frame.dimensions);
-        assert!(
-            render_frame(&session, 1, &CancellationToken::new(), false)
-                .unwrap()
-                .clipping
-                .is_none()
-        );
+        assert!(result.clipping.is_none());
+        let clipped = analyze_frame(
+            &frame,
+            Some(result.analysis.clone()),
+            &CancellationToken::new(),
+            true,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&clipped.analysis, &result.analysis));
+        assert_eq!(clipped.clipping.unwrap().dimensions, frame.dimensions);
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        assert!(render_frame(&session, 1, &cancelled, true).is_err());
+        assert!(analyze_frame(&frame, Some(result.analysis), &cancelled, true).is_err());
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,6 +112,8 @@ pub struct Scopes {
     generation: u64,
     key: Option<RasterKey>,
     running: bool,
+    raster_token: CancellationToken,
+    analysis_error: Option<String>,
     enabled: bool,
     error: Option<String>,
 }
@@ -123,6 +129,8 @@ impl Scopes {
             generation: 0,
             key: None,
             running: false,
+            raster_token: CancellationToken::new(),
+            analysis_error: None,
             enabled: true,
             error: None,
         }
@@ -131,6 +139,7 @@ impl Scopes {
         self.locale = locale;
     }
     fn clear(&mut self, window: &mut Window) {
+        self.raster_token.cancel();
         if let Some(image) = self.image.take() {
             let _ = window.drop_image(image);
         }
@@ -141,6 +150,7 @@ impl Scopes {
         &mut self,
         analysis: Option<Arc<ScopeAnalysis>>,
         label: String,
+        error: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -149,11 +159,12 @@ impl Scopes {
             (None, None) => true,
             _ => false,
         };
-        if same && self.label == label {
+        if same && self.label == label && self.analysis_error == error {
             return;
         }
         self.analysis = analysis;
         self.label = label;
+        self.analysis_error = error;
         let Some(generation) = self.generation.checked_add(1) else {
             self.error = Some("Scope counter exhausted".into());
             return;
@@ -193,7 +204,13 @@ impl Scopes {
             return;
         };
         self.running = true;
+        self.raster_token = CancellationToken::new();
+        let token = self.raster_token.clone();
+        let worker_token = token.clone();
         let task = cx.background_executor().spawn(async move {
+            if worker_token.is_cancelled() {
+                return Err("Scope analysis cancelled".into());
+            }
             analysis
                 .render(key.kind, key.dimensions)
                 .map_err(|e| e.to_string())
@@ -202,7 +219,7 @@ impl Scopes {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.running = false;
-                if this.current_key() == Some(key) {
+                if !token.is_cancelled() && this.current_key() == Some(key) {
                     this.clear(window);
                     this.key = Some(key);
                     match result.and_then(upload_raster) {
@@ -289,7 +306,9 @@ impl Render for Scopes {
             .overflow_hidden()
             .bg(rgb(t::JUDGE_SUNK))
             .child(measure);
-        if self.kind == ScopeKind::PixelInspector {
+        if let Some(error) = &self.analysis_error {
+            body = body.child(div().p_2().text_sm().child(error.clone()));
+        } else if self.kind == ScopeKind::PixelInspector {
             let sample = self.analysis.as_ref().and_then(|a| {
                 let dimensions = a.dimensions();
                 a.sample_pixel(dimensions.width / 2, dimensions.height / 2)

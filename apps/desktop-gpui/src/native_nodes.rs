@@ -2,8 +2,26 @@
 use super::*;
 use rawweave_gpui::i18n::tr;
 
+pub(super) const WORKING_ZOOM: f32 = 0.65;
+
 impl Editor {
     fn parameter_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let locale = self.workspace.locale;
+        let visible_fields = self.fields.iter().enumerate()
+            .filter(|(_, field)| !field.draft.ux.advanced || self.show_advanced);
+        let exact_field = |field: &Field| {
+            field.draft.descriptor.parameter_type != ParameterType::Boolean
+                && field.draft.ux.options.is_empty()
+        };
+        let help = || div()
+            .font_family(t::Face::Body.family())
+            .text_size(t::Face::Body.size())
+            .text_color(rgb(t::BENCH_INK_DIM));
+        let range = || div()
+            .font_family(t::Face::Readout.family())
+            .text_size(t::Face::Readout.size())
+            .text_color(rgb(t::BENCH_INK_DIM));
+        let graph = self.session.editor.graph();
         div()
                                     .id("parameters")
                                     .test_support()
@@ -15,16 +33,25 @@ impl Editor {
                                     .v_flex()
                                     .p_3()
                                     .gap_2()
-                                    .child(div().h_flex().flex_wrap().gap_2()
-                                        .child(div().font_weight(FontWeight::BOLD).child(tr(self.workspace.locale, "Parameters")))
-                                        .child(Button::new("collapse-node-controls").small().label(tr(self.workspace.locale, "Collapse controls"))
-                                            .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); this.controls_open = false; this.flow.update(cx, |_, cx| cx.notify()); cx.notify(); }))))
+                                    .child(div().font_weight(FontWeight::BOLD).child(tr(self.workspace.locale, "Parameters")))
                                     .when(self.fields.iter().any(|field|field.draft.ux.advanced),|view|view.child(Button::new("advanced-parameters").label(if self.show_advanced {tr(self.workspace.locale, "Hide Advanced")} else {tr(self.workspace.locale, "Show Advanced")}).on_click(cx.listener(|this,_,window,cx|{window.focus(&this.focus,cx);this.show_advanced = !this.show_advanced;cx.notify();}))))
-                                    .children(self.fields.iter().enumerate().filter(|(_,field)| !field.draft.ux.advanced || self.show_advanced).map(|(index,field)| {
-                                        let ux=&field.draft.ux;
-                                        let points=if ux.point_curve {curve_points(field.draft.text(),ux.scalar_curve).ok()} else {None};
-                                        let control=if field.draft.descriptor.parameter_type==ParameterType::Boolean {
-                                            Checkbox::new(("boolean",index)).label(tr(self.workspace.locale, &ux.name)).checked(matches!(field.draft.committed(),ParameterValue::Boolean(true)))
+                                    .when(visible_fields.clone().any(|(_, field)| exact_field(field)), |view| {
+                                        view.child(help().child(tr(locale, "Exact fields: Enter or click away to apply. Escape cancels.")))
+                                    })
+                                    .children(visible_fields.map(|(index,field)| {
+                                        let ux = &field.draft.ux;
+                                        let driver = self.selected.as_ref().and_then(|id| {
+                                            graph.edges().iter().find(|edge| edge.to_node.as_str() == id
+                                                && edge.to_port == field.draft.descriptor.id)
+                                        });
+                                        let editable = driver.is_none() || self.fallback_fields.contains(&index);
+                                        let boolean = field.draft.descriptor.parameter_type == ParameterType::Boolean;
+                                        let points = if editable && ux.point_curve {
+                                            curve_points(field.draft.text(), ux.scalar_curve).ok()
+                                        } else { None };
+                                        let control = editable.then(|| if boolean {
+                                            Checkbox::new(("boolean",index)).label(tr(locale, &ux.name).to_owned())
+                                                .checked(matches!(field.draft.committed(),ParameterValue::Boolean(true)))
                                                 .on_click(cx.listener(move |this,value,window,cx|this.choose_field(index,ParameterValue::Boolean(*value),window,cx))).into_any_element()
                                         } else if !ux.options.is_empty() {
                                             let options=ux.options.clone();let current=field.draft.text().to_owned();let weak=cx.entity().downgrade();
@@ -32,8 +59,8 @@ impl Editor {
                                             Button::new(("choice",index)).label(label).dropdown_menu(move |mut menu,_,_| {
                                                 for (value,label) in &options {let value=value.clone();let weak=weak.clone();menu=menu.item(PopupMenuItem::new(label.clone()).checked(value==current).on_click(move |_,window,cx|{let _=weak.update(cx,|this,cx|this.choose_field(index,ParameterValue::String(value.clone()),window,cx));}));}menu
                                             }).into_any_element()
-                                        } else {match &field.state {AnyInputState::Input(state)=>Input::new(state).into_any_element(),AnyInputState::Textarea(state)=>Textarea::new(state).into_any_element(),_=>div().child("Unsupported parameter field").into_any_element()}};
-                                        div().v_flex().gap_1().border_b_1().border_color(rgb(t::ROOM_LINE)).pb_2()
+                                        } else {match &field.state {AnyInputState::Input(state)=>Input::new(state).into_any_element(),AnyInputState::Textarea(state)=>Textarea::new(state).into_any_element(),_=>div().child("Unsupported parameter field").into_any_element()}});
+                                        div().v_flex().gap_1().border_b_1().border_color(rgb(t::BENCH_LINE)).pb_2()
                                             .capture_key_down(cx.listener(move |this,event:&KeyDownEvent,window,cx| {
                                                 let text_focused=this.fields.get(index).is_some_and(|field|field.state.focus_handle(cx).is_focused(window));
                                                 if !text_focused {return;}
@@ -59,11 +86,59 @@ impl Editor {
                                                         div()
                                                             .font_family(t::Face::Readout.family())
                                                             .text_size(t::Face::Readout.size())
-                                                            .text_color(rgb(t::ROOM_INK_DIM))
+                                                            .text_color(rgb(t::BENCH_INK_DIM))
                                                             .child(format!("({unit})")),
                                                     ))
-                                                .child(div().capture_any_mouse_down(cx.listener(move |this,_,window,cx|this.cancel_field(index,window,cx))).child(Button::new(("reset",index)).label(tr(self.workspace.locale, "Reset")).disabled(!field.draft.modified()).on_click(cx.listener(move |this,_,window,cx|this.reset_field(index,window,cx)))))
-                                                .child(Button::new(("port",index)).label(if field.exposed {tr(self.workspace.locale, "Hide input")} else {tr(self.workspace.locale, "As input")}).on_click(cx.listener(move |this,_,window,cx|this.toggle_parameter_port(index,window,cx)))))
+                                                    .when_some(driver, |view, edge| {
+                                                        let node = self.session.localized_node_label(edge.from_node.as_str(), locale);
+                                                        let port = graph.node(&edge.from_node)
+                                                            .and_then(|source| source.descriptor.outputs.iter().find(|port| port.id == edge.from_port))
+                                                            .map_or(edge.from_port.as_str(), |port| tr(locale, &port.name));
+                                                        view.child(help().child(message(locale, "Driven by {node} · {port}", &[("node", &node), ("port", port)])))
+                                                    }))
+                                            .when_some(driver, |view, edge| {
+                                                let source = edge.from_node.as_str().to_owned();
+                                                view.child(Button::new(("jump-to-driver", index)).small().ghost()
+                                                    .label(tr(locale, "Jump to source"))
+                                                    .on_click(cx.listener(move |this, _, window, cx| this.jump_to_node(&source, window, cx))))
+                                            })
+                                            .when(driver.is_some(), |view| {
+                                                let label = if editable { "Editing stored fallback" } else { "Stored fallback" };
+                                                view.child(help().child(tr(locale, label)))
+                                                    .child(help().child(tr(locale, "Used when this input is disconnected.")))
+                                            })
+                                            .when(!editable, |view| {
+                                                let stored = field.draft.committed_text();
+                                                let value = if boolean {
+                                                    tr(locale, if stored == "true" { "On" } else { "Off" }).to_owned()
+                                                } else {
+                                                    ux.options.iter().find(|(value, _)| value == &stored)
+                                                        .map_or(stored, |(_, label)| tr(locale, label).to_owned())
+                                                };
+                                                view.child(range().id(("stored-fallback", index)).test_support()
+                                                    .whitespace_nowrap().overflow_hidden().text_ellipsis().child(value))
+                                                    .child(Button::new(("edit-fallback", index)).small()
+                                                        .label(tr(locale, "Edit fallback"))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            let Some(field) = this.fields.get(index) else { return };
+                                                            this.fallback_fields.insert(index);
+                                                            if exact_field(field) {
+                                                                window.focus(&field.state.focus_handle(cx), cx);
+                                                            }
+                                                            this.flow.update(cx, |_, cx| cx.notify());
+                                                            cx.notify();
+                                                        })))
+                                            })
+                                            .child(div().h_flex().flex_wrap().gap_1()
+                                                .when(editable, |view| view.child(
+                                                    div().capture_any_mouse_down(
+                                                        cx.listener(move |this, _, window, cx| this.cancel_field(index, window, cx))
+                                                    ).child(Button::new(("reset", index)).small().label(tr(locale, "Reset"))
+                                                        .disabled(!field.draft.modified())
+                                                        .on_click(cx.listener(move |this, _, window, cx| this.reset_field(index, window, cx))))))
+                                                .child(Button::new(("port", index)).small()
+                                                    .label(if field.exposed { tr(locale, "Hide input") } else { tr(locale, "As input") })
+                                                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_parameter_port(index, window, cx)))))
                                             .when_some(points.as_ref(),|view,points| {
                                                 let selected=field.curve_index.min(points.len().saturating_sub(1));
                                                 view.child(div().v_flex().gap_1()
@@ -79,16 +154,28 @@ impl Editor {
                                                         .child(Button::new(("curve-remove",index)).label(tr(self.workspace.locale, "Delete point")).disabled(selected==0||selected+1>=points.len()).on_click(cx.listener(move |this,_,window,cx|this.edit_curve_points(index,true,window,cx)))))
                                                     .child(div().font_family(t::Face::Label.family()).font_weight(t::Face::Label.weight()).text_size(t::Face::Label.size()).text_color(rgb(t::ROOM_INK_DIM)).child(tr(self.workspace.locale, "Add inserts the midpoint of the widest input interval. Endpoints cannot be deleted with these controls; edit exact x,y pairs below."))))
                                             })
-                                            .when(ux.point_curve || (self.selected.as_ref().is_some_and(|id| self.session.editor.graph().node(&CoreNodeId::from(id.as_str())).is_some_and(|node| node.type_id == "core.curves")) && field.draft.descriptor.id == "gamma"), |view| view.child(self.curve_plot(index, cx)))
-                                            .child(control)
-                                            .when(ux.multiline,|view|view.child(div().font_family(t::Face::Label.family()).font_weight(t::Face::Label.weight()).text_size(t::Face::Label.size()).text_color(rgb(t::ROOM_INK_DIM)).child(tr(self.workspace.locale, "Shift+Enter inserts a line; Enter applies; Escape cancels."))))
-                                            .when_some(field.slider.as_ref(),|view,slider|view.child(Slider::new(slider).w_full()))
-                                            .child(div().font_family(t::Face::Label.family()).font_weight(t::Face::Label.weight()).text_size(t::Face::Label.size()).text_color(rgb(t::ROOM_INK_DIM)).child(tr(self.workspace.locale, &ux.description).to_owned()))
-                                            .when(field.draft.outside_recommended(),|view|view.child(div().text_xs().child(tr(self.workspace.locale, "Outside recommended slider range; exact value is preserved."))))
-                                            .when_some(self.selected.as_ref().and_then(|id| self.session.editor.graph().edges().iter().find(|edge| edge.to_node.as_str()==id && edge.to_port==field.draft.descriptor.id)), |view, edge| view.child(div().text_xs().child(format!("Driven by {} · {}",self.session.node_label(edge.from_node.as_str()),edge.from_port))))
-                                            .when_some(field.error.as_ref(),|view,error|view.child(div().text_xs().text_color(rgb(t::WAX_RED_INK)).child(error.clone())))
+                                            .when(editable && (ux.point_curve || (self.selected.as_ref().is_some_and(|id| graph.node(&CoreNodeId::from(id.as_str())).is_some_and(|node| node.type_id == "core.curves")) && field.draft.descriptor.id == "gamma")), |view| view.child(self.curve_plot(index, cx)))
+                                            .when_some(control, |view, control| view.child(
+                                                div().id(("parameter-editor", index)).test_support().child(control)
+                                            ))
+                                            .when(editable && ux.multiline, |view| view.child(help().child(tr(locale, "Shift+Enter inserts a new line."))))
+                                            .when_some(field.draft.allowed_bounds(false), |view, text| view.child(range().child(text)))
+                                            .when_some(field.slider.as_ref().filter(|_| editable), |view, slider| {
+                                                view.child(Slider::new(slider).w_full())
+                                                    .when_some(field.draft.recommended_bounds(), |view, text| view.child(range().child(text)))
+                                                    .when(field.draft.outside_recommended(), |view| view.child(help().child(tr(locale, "Outside recommended slider range; exact value is preserved."))))
+                                            })
+                                            .child(help().child(tr(locale, &ux.description).to_owned()))
+                                            .when_some(field.error.as_ref().filter(|_| editable), |view, error| view.child(help().text_color(rgb(t::WAX_RED_INK)).child(error.clone())))
                                     })).into_any_element()
     }
+}
+
+fn has_image_input(node: &FlowNode) -> bool {
+    node.handles.iter().any(|handle| {
+        handle.handle_type == gpui_flow::HandleType::Target
+            && matches!(handle.id.as_deref(), Some("image" | "scene"))
+    })
 }
 
 impl Editor {
@@ -105,20 +192,16 @@ impl Editor {
             .filter_map(|handle| handle.offset)
             .fold(64.0, f32::max);
         let selected = self.selected.as_deref() == Some(node.id.as_ref());
-        let focus_id = node.id.to_string();
         // Commit, then clarify: selecting one frame recedes the rest of the strip.
         let selection_focus = self.selected.is_some();
-        let source = self
-            .session
-            .image_input_target(node.id.as_ref())
-            .map(|(id, _)| self.session.node_label(&id));
-        let image_node = self
-            .session
-            .editor
-            .graph()
-            .node(&CoreNodeId::from(node.id.as_ref()))
-            .is_some_and(|node| node.descriptor.inputs.iter().any(|port| port.id == "image"));
-        self.geometry.update(cx, |helper, _| helper.zoom = zoom);
+        let working = selected && zoom >= WORKING_ZOOM;
+        let image_node = working && has_image_input(node);
+        let has_controls = !self.fields.is_empty() || image_node;
+        let editing = working && has_controls && self.controls_open;
+        let focus_id = node.id.clone();
+        if editing && image_node {
+            self.geometry.update(cx, |helper, _| helper.zoom = zoom);
+        }
         div()
             .id(SharedString::from(format!("node-content-{}", node.id)))
             .test_support()
@@ -130,64 +213,92 @@ impl Editor {
             .when(selection_focus && !selected, |view| view.opacity(0.72))
             .child(
                 div()
-                    .font_family(t::Face::Title.family())
-                    .font_weight(t::Face::Title.weight())
-                    .text_size(px(12.0 * zoom))
+                    .v_flex()
+                    .justify_center()
+                    .h(px(44.0 * zoom))
+                    .gap(px(2.0 * zoom))
+                    .border_b_1()
+                    .border_color(rgb(t::BENCH_LINE))
                     .child(
-                        self.session
-                            .localized_node_label(node.id.as_ref(), self.workspace.locale),
-                    ),
+                        div()
+                            .font_family(t::Face::Title.family())
+                            .font_weight(t::Face::Title.weight())
+                            .text_size(t::Face::Title.size() * zoom)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(node.label.clone()),
+                    )
+                    .when(zoom >= WORKING_ZOOM, |header| {
+                        header.child(
+                            div()
+                                .font_family(t::Face::EdgeCode.family())
+                                .font_weight(t::Face::EdgeCode.weight())
+                                .text_size(t::Face::EdgeCode.size() * zoom)
+                                .text_color(rgb(t::BENCH_INK_DIM))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(t::code(node.node_type.as_deref().unwrap_or_default())),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .font_family(t::Face::EdgeCode.family())
-                    .font_weight(t::Face::EdgeCode.weight())
-                    .text_size(px(9.0 * zoom))
-                    .text_color(rgb(t::BENCH_INK_DIM))
-                    .child(t::code(node.node_type.as_deref().unwrap_or_default())),
-            )
-            .child(div().h(px((ports - 36.0) * zoom)).flex_shrink_0())
-            .when(selected, |view| {
-                view.child(
-                    Button::new("focus-node-controls")
-                        .small()
-                        .label(tr(self.workspace.locale, "Focus node"))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reveal_canvas_node(&focus_id, cx)
-                        })),
-                )
-            })
-            .when(image_node, |view| {
+            .child(div().h(px((ports - 40.0) * zoom)).flex_shrink_0())
+            .when(working, |view| {
                 view.child(
                     div()
-                        .font_family(t::Face::EdgeCode.family())
-                        .font_weight(t::Face::EdgeCode.weight())
-                        .text_size(px(9.0 * zoom))
-                        .text_color(rgb(t::BENCH_INK_DIM))
+                        .h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(rgb(t::BENCH_LINE))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(has_controls, |row| {
+                            let (id, label) = if editing {
+                                ("collapse-node-controls", "Collapse controls")
+                            } else {
+                                ("open-node-controls", "Edit controls")
+                            };
+                            row.child(
+                                Button::new(id)
+                                    .small()
+                                    .label(tr(self.workspace.locale, label))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.focus, cx);
+                                        this.controls_open = !editing;
+                                        this.refresh_geometry(window, cx);
+                                        this.flow.update(cx, |_, cx| cx.notify());
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
-                            source
-                                .map(|name| format!("Input image from {name}"))
-                                .unwrap_or_else(|| {
-                                    tr(
-                                        self.workspace.locale,
-                                        "Input image: connect an image output socket",
-                                    )
-                                    .into()
-                                }),
+                            Button::new("focus-node-controls")
+                                .small()
+                                .ghost()
+                                .label(tr(self.workspace.locale, "Focus node"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_canvas_node(&focus_id, cx)
+                                })),
                         ),
                 )
             })
-            .when(selected && !self.controls_open, |view| {
+            .when(editing, |view| {
                 view.child(
-                    Button::new("open-node-controls")
-                        .small()
-                        .label(tr(self.workspace.locale, "Edit controls"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.controls_open = true;
-                            this.flow.update(cx, |_, cx| cx.notify());
-                            cx.notify();
-                        })),
+                    div()
+                        .id("inline-node-controls")
+                        .test_support()
+                        .w_full()
+                        .max_h(px(
+                            (self.canvas_size.1 - (ports + 110.0) * zoom).clamp(90.0, 420.0 * zoom)
+                        ))
+                        .overflow_y_scroll()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(self.parameter_references(node.id.as_ref(), cx))
+                        .when(image_node, |view| view.child(self.geometry.clone()))
+                        .when(!self.fields.is_empty(), |view| view.child(self.parameter_controls(cx))),
                 )
             })
             // The perforated strip along the bottom edge is where a frame is
@@ -208,7 +319,10 @@ impl Editor {
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(x, bounds.origin.y),
-                                            size(px(tick).min(bounds.size.width), px(5.0 * zoom)),
+                                            size(
+                                                px(tick).min(bounds.right() - x),
+                                                px(5.0 * zoom),
+                                            ),
                                         ),
                                         rgb(t::BENCH_MOUNT),
                                     ));
@@ -219,35 +333,47 @@ impl Editor {
                         .size_full(),
                     ),
             )
-            .when(selected && self.controls_open, |view| {
-                view.child(
-                    div()
-                        .id("inline-node-controls")
-                        .test_support()
-                        .w_full()
-                        .max_h(px(
-                            (self.canvas_size.1 - (ports + 110.0) * zoom).clamp(90.0, 420.0 * zoom)
-                        ))
-                        .overflow_y_scroll()
-                        // Fields and helper gestures must never start a node drag or canvas zoom.
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(self.parameter_references(node.id.as_ref(), cx))
-                        .when(image_node, |view| view.child(self.geometry.clone()))
-                        .when(!self.fields.is_empty(), |view| {
-                            view.child(self.parameter_controls(cx))
-                        }),
-                )
-            })
             .into_any_element()
     }
 
+    fn visible_geometry_node(&self, cx: &App) -> Option<&str> {
+        if self.mode != WorkspaceMode::Workflow || !self.controls_open {
+            return None;
+        }
+        let state = self.flow_state.read(cx);
+        let zoom = state.viewport.zoom;
+        if zoom < WORKING_ZOOM {
+            return None;
+        }
+        let id = self.selected.as_deref()?;
+        let node = state.get_node_by_id(id)?;
+        let (x, y) = state.viewport.flow_to_screen(node.position);
+        let width = node.measured_width.unwrap_or(px(334.0)).as_f32() * zoom;
+        let height = node.measured_height.unwrap_or(px(112.0)).as_f32() * zoom;
+        if x + width <= 0.0
+            || y + height <= 0.0
+            || x >= self.canvas_size.0
+            || y >= self.canvas_size.1
+            || node.hidden
+            || !has_image_input(node)
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    pub(super) fn refresh_geometry_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.visible_geometry_node(cx).is_some();
+        if visible != self.geometry.read(cx).is_active() {
+            self.refresh_geometry(window, cx);
+        }
+    }
+
     pub(super) fn refresh_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.session.clone();
-        let node = self.selected.clone();
+        let node = self.visible_geometry_node(cx);
         let generation = self.source_generation;
         self.geometry.update(cx, |helper, cx| {
-            helper.configure(session, node, generation, window, cx)
+            helper.configure(&self.session, node, generation, window, cx)
         });
     }
 
@@ -282,8 +408,8 @@ impl Editor {
 
 pub(super) struct GeometryHelper {
     owner: WeakEntity<Editor>,
-    session: Session,
-    key: Option<(String, u64, u64)>,
+    driven: bool,
+    key: Option<(rawweave_graph::OutputDependencyIdentity, u64)>,
     node: Option<String>,
     kind: String,
     image: Option<std::sync::Arc<RenderImage>>,
@@ -300,7 +426,7 @@ impl GeometryHelper {
     pub(super) fn new(owner: WeakEntity<Editor>) -> Self {
         Self {
             owner,
-            session: Session::default(),
+            driven: false,
             key: None,
             node: None,
             kind: String::new(),
@@ -315,54 +441,103 @@ impl GeometryHelper {
             zoom: 1.0,
         }
     }
+    pub(super) fn is_active(&self) -> bool {
+        self.node.is_some()
+    }
+
     fn configure(
         &mut self,
-        session: Session,
-        node: Option<String>,
+        session: &Session,
+        node: Option<&str>,
         source_generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = node.as_ref().map(|node| {
-            (
-                node.clone(),
-                session.editor.graph().revision(),
-                source_generation,
-            )
+        let Some(node) = node else {
+            let was_active = self.node.take().is_some();
+            if was_active {
+                self.token.cancel();
+                self.start = None;
+                self.end = None;
+            }
+            let stale_source = self
+                .key
+                .as_ref()
+                .is_some_and(|(_, generation)| *generation != source_generation);
+            if stale_source || (was_active && self.image.is_none()) {
+                self.key = None;
+                self.dimensions = None;
+                self.origin = (0, 0);
+                self.status = "Connect an image input to use these controls".into();
+                if let Some(image) = self.image.take() {
+                    let _ = window.drop_image(image);
+                }
+            }
+            if was_active || stale_source {
+                cx.notify();
+            }
+            return;
+        };
+        let graph = session.editor.graph();
+        let record = graph.node(&CoreNodeId::from(node));
+        let kind = record.map_or("", |node| node.type_id.as_str());
+        let driven = record.is_some_and(|node| {
+            node.exposed_parameters.iter().any(|id| {
+                matches!(
+                    id.as_str(),
+                    "x" | "y" | "width" | "height" | "start_x" | "start_y"
+                        | "end_x" | "end_y" | "center_x" | "center_y" | "radius"
+                )
+            })
         });
+        let changed_node = self.node.as_deref() != Some(node) || self.kind != kind;
+        if changed_node {
+            self.node = Some(node.to_owned());
+            self.kind = kind.to_owned();
+            self.start = None;
+            self.end = None;
+        }
+        let changed_driven = self.driven != driven;
+        self.driven = driven;
+        let key = session
+            .source
+            .as_ref()
+            .and_then(|_| session.image_input_target(node))
+            .and_then(|(upstream, port)| graph.output_dependency_identity(&upstream, &port))
+            .map(|dependency| (dependency, source_generation));
         if key == self.key {
+            if changed_node || changed_driven {
+                cx.notify();
+            }
             return;
         }
         self.token.cancel();
-        self.token = rawweave_rendering::CancellationToken::new();
         self.start = None;
         self.end = None;
         self.dimensions = None;
+        self.origin = (0, 0);
         if let Some(image) = self.image.take() {
             let _ = window.drop_image(image);
         }
-        self.kind = node
-            .as_ref()
-            .and_then(|id| session.editor.graph().node(&CoreNodeId::from(id.as_str())))
-            .map(|node| node.type_id.clone())
-            .unwrap_or_default();
-        self.node = node.clone();
-        self.key = key.clone();
-        self.session = session.clone();
-        self.status = "Connect an image input to use these controls".into();
-        let Some(node) = node.filter(|id| session.image_input_target(id).is_some()) else {
+        self.key = key;
+        if self.key.is_none() {
+            self.status = "Connect an image input to use these controls".into();
             cx.notify();
             return;
-        };
+        }
         self.status = "Reading input image…".into();
+        self.token = rawweave_rendering::CancellationToken::new();
         let token = self.token.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { session.image_input_preview(&node, &token) });
+        let worker_token = token.clone();
+        let snapshot = session.clone();
+        let node = node.to_owned();
+        let task = cx.background_executor().spawn(async move {
+            snapshot.image_input_preview(&node, &worker_token)
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _, cx| {
-                if this.key != key || this.token.is_cancelled() {
+                if token.is_cancelled() {
                     return;
                 }
                 match result.and_then(|preview| {
@@ -472,31 +647,7 @@ impl GeometryHelper {
         cx.notify();
     }
     fn driven(&self) -> bool {
-        self.node
-            .as_ref()
-            .and_then(|id| {
-                self.session
-                    .editor
-                    .graph()
-                    .node(&CoreNodeId::from(id.as_str()))
-            })
-            .is_some_and(|node| {
-                node.exposed_parameters.iter().any(|id| {
-                    matches!(
-                        id.as_str(),
-                        "x" | "y"
-                            | "width"
-                            | "height"
-                            | "start_x"
-                            | "start_y"
-                            | "end_x"
-                            | "end_y"
-                            | "center_x"
-                            | "center_y"
-                            | "radius"
-                    )
-                })
-            })
+        self.driven
     }
 }
 impl Render for GeometryHelper {

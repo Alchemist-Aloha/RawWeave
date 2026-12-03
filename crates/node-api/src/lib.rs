@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rawweave_color::{DisplayRGB, SceneLinearRGB};
 use rawweave_image::{ConfidenceMap, DepthMap, Image, LabelMap, Mask, MaskSet, Region, RegionSet};
 use rawweave_raw::{CameraMetadata, EmbeddedPreview, ExifMetadata, Mosaic, RawFrame};
-use rawweave_rendering::{PreviewQuality, RenderContext, TileCoord, TileRequest};
+use rawweave_rendering::{CancellationToken, PreviewQuality, RenderContext, TileCoord, TileRequest};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
@@ -563,9 +563,29 @@ pub struct EvaluationContext {
     pub tile: TileCoord,
     pub mip_level: u8,
     pub quality: PreviewQuality,
+    /// Shared cooperative cancellation for this graph evaluation, when requested.
+    pub cancellation: Option<CancellationToken>,
 }
 
 impl EvaluationContext {
+    pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    pub fn check_cancelled(&self) -> Result<(), NodeError> {
+        if self.is_cancelled() {
+            return Err(NodeError::Message("evaluation cancelled".into()));
+        }
+        Ok(())
+    }
+
     pub fn with_source_image(source_image: Image) -> Self {
         Self {
             source_image: Some(source_image),
@@ -728,6 +748,19 @@ struct RegisteredNode {
 
 type SharedNodeFactory = Arc<dyn Fn() -> Box<dyn NodeInstance> + Send + Sync>;
 
+/// Identity of a registered implementation across registry clones. Two
+/// implementations with the same descriptor need not execute the same code.
+#[derive(Clone)]
+pub struct NodeImplementationIdentity(SharedNodeFactory);
+
+impl PartialEq for NodeImplementationIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for NodeImplementationIdentity {}
+
 impl fmt::Debug for RegisteredNode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -785,6 +818,12 @@ impl NodeRegistry {
 
     pub fn descriptor(&self, type_id: &str) -> Option<&NodeDescriptor> {
         self.nodes.get(type_id).map(|node| &node.descriptor)
+    }
+
+    pub fn implementation_identity(&self, type_id: &str) -> Option<NodeImplementationIdentity> {
+        self.nodes
+            .get(type_id)
+            .map(|node| NodeImplementationIdentity(Arc::clone(&node.factory)))
     }
 
     pub fn instantiate(&self, type_id: &str) -> Option<Box<dyn NodeInstance>> {

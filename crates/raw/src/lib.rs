@@ -304,22 +304,29 @@ impl Mosaic {
     /// Apply a deterministic operation to every sample and validate the result.
     pub fn map_samples(
         &self,
-        mut map: impl FnMut(usize, f32, CfaColor) -> f32,
+        map: impl FnMut(usize, f32, CfaColor) -> f32,
     ) -> Result<Self, RawError> {
-        let samples = self
-            .samples
-            .iter()
-            .enumerate()
-            .map(|(index, sample)| {
-                let x = index as u32 % self.dimensions.width;
-                let y = index as u32 / self.dimensions.width;
-                map(
-                    index,
-                    *sample,
-                    self.cfa.color_at(x, y).unwrap_or(CfaColor::Unknown),
-                )
-            })
-            .collect();
+        self.map_samples_with_cancellation(map, || false)
+    }
+
+    pub fn map_samples_with_cancellation(
+        &self,
+        mut map: impl FnMut(usize, f32, CfaColor) -> f32,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Self, RawError> {
+        let mut samples = Vec::with_capacity(self.samples.len());
+        for (index, sample) in self.samples.iter().enumerate() {
+            if index % 4096 == 0 && is_cancelled() {
+                return Err(RawError::Cancelled);
+            }
+            let x = index as u32 % self.dimensions.width;
+            let y = index as u32 / self.dimensions.width;
+            samples.push(map(
+                index,
+                *sample,
+                self.cfa.color_at(x, y).unwrap_or(CfaColor::Unknown),
+            ));
+        }
         self.with_samples(samples)
     }
 
@@ -1017,6 +1024,8 @@ impl RawFrame {
 /// Errors raised while validating or adapting a RAW frame.
 #[derive(Debug, Error, PartialEq)]
 pub enum RawError {
+    #[error("RAW evaluation cancelled")]
+    Cancelled,
     /// Dimensions could not be represented as a pixel count.
     #[error("RAW dimensions overflow")]
     DimensionsOverflow,

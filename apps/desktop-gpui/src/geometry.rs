@@ -1,6 +1,7 @@
 //! Presentation-only image gestures; parameter application still runs Rust graph nodes.
-use rawweave_image::Dimensions;
-use rawweave_node_api::ParameterValue;
+use rawweave_image::{Dimensions, Region};
+use rawweave_node_api::{ParameterValue, Value};
+use rawweave_rendering::CancellationToken;
 use std::collections::BTreeMap;
 
 pub fn crop_preset(
@@ -152,57 +153,124 @@ impl crate::Session {
             })
             .map(|edge| (edge.from_node.as_str().to_owned(), edge.from_port.clone()))
     }
-    /// Read the connected input at mip 0 for accurate dimensions/origin, then upload only a bounded thumbnail.
+    /// Use coordinate-only bounds when the engine can evaluate an exact proxy.
+    /// Other paths are evaluated once at full size for both bounds and pixels.
     pub fn image_input_preview(
         &self,
         id: &str,
-        cancellation: &rawweave_rendering::CancellationToken,
+        cancellation: &CancellationToken,
     ) -> Result<InputPreview, String> {
-        if cancellation.is_cancelled() {
-            return Err("Input preview cancelled".into());
-        }
-        let mut input = self.clone();
-        input.target = self
+        crate::check_preview_cancelled(Some(cancellation))?;
+        let target = self
             .image_input_target(id)
             .ok_or("Connect an image input to use these controls")?;
-        let value = input
-            .evaluate(0)
+        let geometry = self.input_proxy_geometry(&target);
+        let evaluation_mip = geometry.map_or(0, |bounds| thumbnail_mip(bounds.dimensions()));
+        let ordinary_proxy = geometry.is_some() && matches!(self.source, Some(crate::Source::Ordinary(_)));
+        let value = self
+            .evaluate_target(
+                &target,
+                evaluation_mip,
+                if ordinary_proxy { evaluation_mip } else { 0 },
+                Some(cancellation),
+            )
             .map_err(|error| self.readable_error(&error))?;
-        if cancellation.is_cancelled() {
-            return Err("Input preview cancelled".into());
-        }
-        let (dimensions, origin) = match &value {
-            rawweave_node_api::Value::Image(image) => (image.dimensions(), image.origin()),
-            rawweave_node_api::Value::SceneLinearRGB(image) => (image.dimensions(), (0, 0)),
-            rawweave_node_api::Value::DisplayRGB(image) => (image.dimensions(), (0, 0)),
-            _ => return Err("Connected input is not an image".into()),
-        };
-        let mip = (0..=6)
-            .find(|mip| dimensions.width.max(dimensions.height).div_ceil(1 << mip) <= 512)
-            .unwrap_or(6);
-        let frame = match value {
-            rawweave_node_api::Value::Image(image) => {
-                let selected = image.sample_mip(mip).map_err(|e| e.to_string())?;
-                crate::PreviewFrame::from_pixels(
-                    selected.dimensions(),
-                    dimensions,
-                    selected.pixels().iter().copied(),
-                )?
+        crate::check_preview_cancelled(Some(cancellation))?;
+        let (frame, origin) = match value {
+            Value::Image(image) => {
+                let geometry = geometry.unwrap_or_else(|| image.global_region());
+                let dimensions = geometry.dimensions();
+                let selected = if ordinary_proxy {
+                    image
+                } else {
+                    image
+                        .sample_mip_with_cancellation(thumbnail_mip(dimensions), || cancellation.is_cancelled())
+                        .map_err(|e| e.to_string())?
+                };
+                // Helper thumbnails historically show ordinary values as-is,
+                // unlike the main viewer's linear-sRGB display conversion.
+                (
+                    crate::PreviewFrame::from_pixels_with_cancellation(
+                        selected.dimensions(),
+                        dimensions,
+                        selected.pixels().iter().copied(),
+                        Some(cancellation),
+                    )?,
+                    (geometry.x, geometry.y),
+                )
             }
-            rawweave_node_api::Value::SceneLinearRGB(scene) => {
-                use rawweave_color::DisplayTransform;
-                crate::display_frame(
-                    rawweave_color::SrgbDisplayTransform
-                        .transform(&scene)
-                        .map_err(|e| e.to_string())?,
-                    mip,
-                )?
+            Value::SceneLinearRGB(scene) => {
+                let mip = thumbnail_mip(scene.dimensions());
+                (crate::scene_display_frame(scene, mip, cancellation)?, (0, 0))
             }
-            rawweave_node_api::Value::DisplayRGB(display) => crate::display_frame(display, mip)?,
+            Value::DisplayRGB(display) => {
+                let mip = thumbnail_mip(display.dimensions());
+                (crate::display_frame(display, mip, cancellation)?, (0, 0))
+            }
             _ => return Err("Connected input is not an image".into()),
         };
         Ok(InputPreview { frame, origin })
     }
+
+    fn input_proxy_geometry(&self, target: &(String, String)) -> Option<Region> {
+        let graph = self.editor.graph();
+        let id = rawweave_core::NodeId::from(target.0.as_str());
+        let data_type = graph.node(&id)?.descriptor.output(&target.1)?.data_type.as_str();
+        match self.source.as_ref()? {
+            crate::Source::Ordinary(image)
+                if data_type == "core.Image" && graph.supports_source_mip(&target.0) =>
+            {
+                Some(image.global_region())
+            }
+            crate::Source::Raw { dimensions, .. }
+                if matches!(data_type, "color.SceneLinearRGB" | "color.DisplayRGB")
+                    && exact_raw_proxy(graph, &id) =>
+            {
+                Some(Region::new(0, 0, dimensions.width, dimensions.height))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn thumbnail_mip(dimensions: Dimensions) -> u8 {
+    (0..=6)
+        .find(|mip| dimensions.width.max(dimensions.height).div_ceil(1 << mip) <= 512)
+        .unwrap_or(6)
+}
+
+/// Demosaic samples the same sensor coordinates as full-size development.
+/// Only known pointwise RAW steps and the attached sensor's own data may
+/// precede it; a connected lens profile can change the sampled appearance.
+fn exact_raw_proxy(graph: &rawweave_graph::Graph, target: &rawweave_core::NodeId) -> bool {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut pending = vec![target];
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(node) = graph.node(id) else {
+            return false;
+        };
+        if !matches!(
+            node.type_id.as_str(),
+            "raw.decode" | "raw.black-level" | "raw.white-balance" | "raw.highlight-reconstruction"
+                | "raw.demosaic" | "raw.camera-transform" | "raw.lens-correction" | "raw.display-transform"
+        ) || node.descriptor.evaluation_policy != rawweave_node_api::EvaluationPolicy::Automatic
+        {
+            return false;
+        }
+        for input in graph.edges().iter().filter(|edge| edge.to_node == *id) {
+            if matches!(
+                (node.type_id.as_str(), input.to_port.as_str()),
+                ("raw.decode", "bytes") | ("raw.lens-correction", "lens_profile")
+            ) {
+                return false;
+            }
+            pending.push(&input.from_node);
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -295,6 +363,82 @@ mod tests {
         let token = rawweave_rendering::CancellationToken::new();
         token.cancel();
         assert!(session.image_input_preview("node-3", &token).is_err());
+    }
+
+    #[test]
+    fn ordinary_input_proxy_retains_full_origin_dimensions_and_unconverted_pixels() {
+        use rawweave_image::{ColorMetadata, Image, PixelFormat};
+
+        let mut session = crate::Session::default();
+        let dimensions = Dimensions::new(513, 5);
+        let origin = (37, 11);
+        let source = Image::from_pixels_with_origin(
+            dimensions,
+            origin,
+            vec![[0.25, 0.5, 0.75, 1.0]; 513 * 5],
+            PixelFormat::Rgba32Float,
+            ColorMetadata::default(),
+        )
+        .unwrap();
+        session.attach(crate::Source::Ordinary(source)).unwrap();
+        session.editor.add_node("pointwise", "core.invert").unwrap();
+        session.editor.add_node("crop", "core.crop").unwrap();
+        session.editor.connect("input", "image", "pointwise", "image").unwrap();
+        session.editor.connect("pointwise", "image", "crop", "image").unwrap();
+        let input = session.image_input_target("crop").unwrap();
+        assert_eq!(session.input_proxy_geometry(&input), Some(Region::new(37, 11, 513, 5)));
+        let preview = session.image_input_preview("crop", &CancellationToken::new()).unwrap();
+        assert_eq!(preview.origin, origin);
+        assert_eq!(preview.frame.full_dimensions, dimensions);
+        assert_eq!(preview.frame.dimensions, Dimensions::new(257, 3));
+        assert_eq!(&preview.frame.bgra[..4], &[64, 128, 191, 255]);
+    }
+
+    #[test]
+    fn raw_helper_selects_exact_sensor_mip_but_not_a_lens_resampling_path() {
+        use rawweave_raw::{DeterministicCorpus, DeterministicDecoder, Mosaic, RawFrame};
+        let fixture = DeterministicCorpus::bayer_12_bit();
+        let dimensions = Dimensions::new(513, 5);
+        let mosaic = Mosaic::new(
+            dimensions,
+            (0..513 * 5).map(|i| ((i * 37) % 4000) as f32).collect(),
+            fixture.mosaic().bit_depth(),
+            fixture.mosaic().cfa().clone(),
+            fixture.mosaic().orientation(),
+        )
+        .unwrap();
+        let frame = RawFrame::new(
+            mosaic,
+            *fixture.black_levels(),
+            *fixture.white_levels(),
+            fixture.camera().clone(),
+            fixture.profile().clone(),
+            None,
+            fixture.embedded_preview().clone(),
+            fixture.exif().clone(),
+        )
+        .unwrap();
+        let mut session = crate::Session {
+            editor: rawweave_project::EditorCore::new_with_raw_decoder(DeterministicDecoder::new(frame)),
+            ..Default::default()
+        };
+        session.attach(crate::Source::Raw {
+            bytes: std::sync::Arc::new(vec![0]),
+            path: "synthetic.nef".into(),
+            dimensions,
+        }).unwrap();
+        let target = ("camera-transform".into(), "scene".into());
+        assert_eq!(session.input_proxy_geometry(&target), Some(Region::new(0, 0, 513, 5)));
+        assert!(session.input_proxy_geometry(&("lens-correction".into(), "scene".into())).is_none());
+        let fast = session.image_input_preview("lens-correction", &CancellationToken::new()).unwrap();
+        let Value::SceneLinearRGB(full) = session.evaluate_target(&target, 0, 0, None).unwrap() else {
+            panic!("camera transform must output scene RGB");
+        };
+        let expected = crate::scene_display_frame(full, 1, &CancellationToken::new()).unwrap();
+        assert_eq!(fast.origin, (0, 0));
+        assert_eq!(fast.frame.full_dimensions, dimensions);
+        assert_eq!(fast.frame.dimensions, Dimensions::new(257, 3));
+        assert_eq!(fast.frame.bgra, expected.bgra);
     }
     #[test]
     fn crop_presets_and_drawing_stay_inside_input_and_masks_keep_global_origin() {
